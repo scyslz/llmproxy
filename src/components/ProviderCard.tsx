@@ -1,6 +1,6 @@
-import React, { useState } from "react";
-import { Model, Provider } from "../types";
-import { Layers, Plus, Trash2, Edit2, Play, CheckCircle2, Shield, Eye, EyeOff, Globe, RefreshCw, Search, Check, X, Sparkles } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Model, Provider, HelloTestEntry } from "../types";
+import { Layers, Plus, Trash2, Edit2, Play, CheckCircle2, Shield, Eye, EyeOff, Globe, RefreshCw, Search, Check, X, Sparkles, Zap } from "lucide-react";
 import { apiFetch } from "../lib/api";
 
 interface ProviderCardProps {
@@ -10,6 +10,25 @@ interface ProviderCardProps {
   onUpdate: (id: string, provider: Partial<Provider>) => void;
   onDelete: (id: string) => void;
 }
+
+// Token limits are shown in compact form (128k, 12.5k, 1m). This is display
+// only — the stored value is always the exact token count.
+const formatTokenLimit = (n: number): string => {
+  if (!n || n <= 0) return "";
+  const compact = (v: number) => String(Number(v.toFixed(2)));
+  if (n >= 1000000) return compact(n / 1000000) + "m";
+  if (n >= 1000) return compact(n / 1000) + "k";
+  return String(n);
+};
+
+const parseTokenLimit = (raw: string): number => {
+  const s = raw.trim().toLowerCase().replace(/[,_\s]/g, "");
+  if (!s) return 0;
+  const m = /^(\d+(?:\.\d+)?)([km])?$/.exec(s);
+  if (!m) return -1; // invalid input: keep the user's text as-is
+  const v = Number(m[1]) * (m[2] === "m" ? 1000000 : m[2] === "k" ? 1000 : 1);
+  return Number.isFinite(v) ? Math.round(v) : -1;
+};
 
 const PRESETS = [
   {
@@ -66,21 +85,31 @@ export default function ProviderCard({
   // New states for API model fetching and keyword filtering
   const [isFetchingModels, setIsFetchingModels] = useState(false);
   const [isLookingUpContext, setIsLookingUpContext] = useState(false);
+  const [isTestingHello, setIsTestingHello] = useState(false);
+  const [helloResults, setHelloResults] = useState<HelloTestEntry[] | null>(null);
+  const [helloError, setHelloError] = useState<string | null>(null);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [lookupNote, setLookupNote] = useState<string | null>(null);
   const [modelKeyword, setModelKeyword] = useState("");
   const [availableRemoteModels, setAvailableRemoteModels] = useState<string[]>([]);
   const [cardSearchKeywords, setCardSearchKeywords] = useState<Record<string, string>>({});
+  // Raw text while a limit input is being edited, so "1." / "k" don't get
+  // rewritten mid-typing. Keys are "ctx:<model>" / "out:<model>".
+  const [limitDrafts, setLimitDrafts] = useState<Record<string, string>>({});
   const [syncingCardId, setSyncingCardId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const resetModalState = () => {
     setIsFetchingModels(false);
     setIsLookingUpContext(false);
+    setIsTestingHello(false);
+    setHelloResults(null);
+    setHelloError(null);
     setFetchError(null);
     setLookupNote(null);
     setModelKeyword("");
     setAvailableRemoteModels([]);
+    setLimitDrafts({});
   };
 
   const applyPreset = (preset: typeof PRESETS[0]) => {
@@ -249,27 +278,81 @@ export default function ProviderCard({
     }
   };
 
-  const setModelContextLength = (model: string, value: number) => {
-    setFormData(prev => {
-      const next = { ...(prev.modelContextLengths || {}) };
-      if (value > 0) {
-        next[model] = value;
-      } else {
-        delete next[model];
+  // Send a minimal "hello" chat request to every selected model. Results are
+  // shown as green/red status icons on the Selected Models rows; the form and
+  // the selection are never changed automatically.
+  const handleTestHello = async () => {
+    const models = currentSelectedModels;
+    if (models.length === 0) {
+      setHelloError("Select at least one model before testing.");
+      setHelloResults(null);
+      return;
+    }
+    if (!formData.baseUrl.trim()) {
+      setHelloError("Please enter a Base URL first.");
+      setHelloResults(null);
+      return;
+    }
+    setIsTestingHello(true);
+    setHelloError(null);
+    setHelloResults(null);
+    try {
+      const res = await apiFetch("/api/models/test-chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          models,
+          providerId: formData.id || (isEditing !== "new" && isEditing ? isEditing : ""),
+          baseUrl: formData.baseUrl.trim(),
+          apiKey: formData.apiKey,
+          chatEndpoint: formData.chatEndpoint,
+          responsesEndpoint: formData.responsesEndpoint,
+          protocol: formData.protocol
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || "Failed to test models");
       }
-      return { ...prev, modelContextLengths: next };
+      setHelloResults(data as HelloTestEntry[]);
+    } catch (err: any) {
+      setHelloError(`Test failed (${err.message || "unknown error"}).`);
+    } finally {
+      setIsTestingHello(false);
+    }
+  };
+
+  // Numeric stores stay in real tokens; drafts hold the raw "128k"/"1m" text
+  // while the user types. On blur, the draft is dropped and the stored value
+  // is re-rendered in compact form.
+  const updateLimit = (
+    field: "modelContextLengths" | "modelMaxOutputs",
+    model: string,
+    raw: string
+  ) => {
+    const key = `${field === "modelContextLengths" ? "ctx" : "out"}:${model}`;
+    setLimitDrafts(prev => {
+      const next = { ...prev };
+      if (raw === "") delete next[key];
+      else next[key] = raw;
+      return next;
+    });
+    const value = parseTokenLimit(raw);
+    if (value < 0) return; // incomplete/invalid text: keep draft, don't touch store
+    setFormData(prev => {
+      const next = { ...(prev[field] || {}) };
+      if (value > 0) next[model] = value;
+      else delete next[model];
+      return { ...prev, [field]: next };
     });
   };
 
-  const setModelMaxOutput = (model: string, value: number) => {
-    setFormData(prev => {
-      const next = { ...(prev.modelMaxOutputs || {}) };
-      if (value > 0) {
-        next[model] = value;
-      } else {
-        delete next[model];
-      }
-      return { ...prev, modelMaxOutputs: next };
+  const clearLimitDraft = (key: string) => {
+    setLimitDrafts(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
     });
   };
 
@@ -309,6 +392,15 @@ export default function ProviderCard({
   const filteredModels = allKnownModels.filter(m =>
     m.toLowerCase().includes(modelKeyword.toLowerCase())
   );
+  const helloByModel = new Map<string, HelloTestEntry>((helloResults || []).map((r) => [r.model, r]));
+  // Drop editing drafts for models that were removed from the selection.
+  useEffect(() => {
+    setLimitDrafts(prev => {
+      const keys = Object.keys(prev).filter(k => currentSelectedModels.includes(k.slice(k.indexOf(":") + 1)));
+      if (keys.length === Object.keys(prev).length) return prev;
+      return Object.fromEntries(keys.map(k => [k, prev[k]]));
+    });
+  }, [formData.modelsString]);
   const pendingModel = modelKeyword.trim();
   const canAddPending = pendingModel !== "" && !allKnownModels.includes(pendingModel);
 
@@ -615,6 +707,16 @@ export default function ProviderCard({
                     <Sparkles className={`w-3.5 h-3.5 ${isLookingUpContext ? "animate-pulse" : ""}`} />
                     <span>{isLookingUpContext ? "Looking up..." : "Auto Context"}</span>
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleTestHello}
+                    disabled={isTestingHello || isLookingUpContext || isFetchingModels || currentSelectedModels.length === 0}
+                    className="inline-flex items-center justify-center bg-sky-600 hover:bg-sky-500 disabled:bg-neutral-300 text-white w-7 h-7 rounded-lg shadow-sm transition-colors cursor-pointer shrink-0"
+                    title="Test selected models: send one minimal 'hello' request to each and mark the rows green/red"
+                    aria-label="Test selected models with hello"
+                  >
+                    <Zap className={`w-3.5 h-3.5 ${isTestingHello ? "animate-pulse" : ""}`} />
+                  </button>
                 </div>
               </div>
 
@@ -626,6 +728,11 @@ export default function ProviderCard({
               {lookupNote && (
                 <div className="text-xs text-neutral-600 bg-neutral-50 border border-neutral-200 rounded-lg p-2.5">
                   {lookupNote}
+                </div>
+              )}
+              {helloError && (
+                <div className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-lg p-2.5 font-medium">
+                  {helloError}
                 </div>
               )}
 
@@ -756,30 +863,41 @@ export default function ProviderCard({
                     {currentSelectedModels.map((m) => {
                       const ctx = formData.modelContextLengths?.[m] || 0;
                       const out = formData.modelMaxOutputs?.[m] || 0;
+                      const test = helloByModel.get(m);
+                      // Test status lives on the model name's color/tooltip —
+                      // no icon column stealing width from long model ids.
+                      const nameClass = test
+                        ? (test.ok ? "text-emerald-700" : "text-red-600")
+                        : "text-neutral-700";
+                      const nameTitle = test
+                        ? (test.ok
+                            ? `Hello OK · HTTP ${test.status} · ${test.durationMs}ms` + (test.reply ? ` · ${test.reply}` : "")
+                            : `Hello failed · HTTP ${test.status || "—"} · ${test.durationMs}ms` + (test.error ? ` · ${test.error}` : ""))
+                        : m;
                       return (
-                        <div key={m} className="flex items-center gap-2 px-3 py-1.5">
-                          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-700" title={m}>
+                        <div key={m} className="flex items-center gap-1.5 px-3 py-1.5">
+                          <span className={`min-w-0 flex-1 truncate font-mono text-[11px] ${nameClass}`} title={nameTitle}>
                             {m}
                           </span>
                           <input
-                            type="number"
-                            min="0"
-                            inputMode="numeric"
-                            placeholder="context"
-                            title="Max context length (tokens)"
-                            value={ctx || ""}
-                            onChange={(e) => setModelContextLength(m, parseInt(e.target.value) || 0)}
-                            className="w-24 shrink-0 rounded-md border border-neutral-200 bg-white px-1.5 py-0.5 text-right font-mono text-[10px] text-neutral-800 outline-none focus:border-neutral-400"
+                            type="text"
+                            inputMode="decimal"
+                            placeholder="ctx"
+                            title="Max context length (tokens) — supports k/m, e.g. 128k or 1m"
+                            value={limitDrafts[`ctx:${m}`] ?? formatTokenLimit(ctx)}
+                            onChange={(e) => updateLimit("modelContextLengths", m, e.target.value)}
+                            onBlur={() => clearLimitDraft(`ctx:${m}`)}
+                            className="w-12 shrink-0 rounded-md border border-neutral-200 bg-white px-0.5 py-0.5 text-right font-mono text-[10px] text-neutral-800 outline-none focus:border-neutral-400"
                           />
                           <input
-                            type="number"
-                            min="0"
-                            inputMode="numeric"
-                            placeholder="max out"
-                            title="Max output tokens"
-                            value={out || ""}
-                            onChange={(e) => setModelMaxOutput(m, parseInt(e.target.value) || 0)}
-                            className="w-20 shrink-0 rounded-md border border-neutral-200 bg-white px-1.5 py-0.5 text-right font-mono text-[10px] text-neutral-800 outline-none focus:border-neutral-400"
+                            type="text"
+                            inputMode="decimal"
+                            placeholder="out"
+                            title="Max output tokens — supports k/m, e.g. 16k or 1m"
+                            value={limitDrafts[`out:${m}`] ?? formatTokenLimit(out)}
+                            onChange={(e) => updateLimit("modelMaxOutputs", m, e.target.value)}
+                            onBlur={() => clearLimitDraft(`out:${m}`)}
+                            className="w-12 shrink-0 rounded-md border border-neutral-200 bg-white px-0.5 py-0.5 text-right font-mono text-[10px] text-neutral-800 outline-none focus:border-neutral-400"
                           />
                           <button
                             type="button"
@@ -798,7 +916,10 @@ export default function ProviderCard({
 
               <p className="text-[10px] text-neutral-500">
                 Limits are optional. Auto Context searches a public model database by model name, then asks the model
-                for anything still missing, and fills both fields. Removing a model drops its limits too.
+                for anything still missing, and fills both fields. The lightning button sends one minimal <code>hello</code>
+                chat request to every selected model and colors each model name green/red (hover the name for details) — the
+                selection is never changed automatically. Limits accept <code>k</code>/<code>m</code> suffixes
+                (e.g. <code>128k</code>, <code>12.5k</code>, <code>1m</code>). Removing a model drops its limits too.
               </p>
 
               <div className="space-y-1.5">

@@ -61,6 +61,16 @@ export interface GroupTestEntry {
   error?: string;
 }
 
+// One "hello" probe result for a model in the provider editor.
+export interface HelloTestEntry {
+  model: string;
+  ok: boolean;
+  status: number;
+  durationMs: number;
+  reply?: string;
+  error?: string;
+}
+
 export interface SystemLog {
   id?: number;
   timestamp: string;

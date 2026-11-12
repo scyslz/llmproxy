@@ -14,6 +14,7 @@ Lightweight LLM API proxy with OpenAI-compatible endpoints and a web dashboard. 
 - **Per-Provider Timeout** — Independent upstream timeout per provider; timeout returns `504` downstream and propagates disconnect
 - **Disconnect Propagation** — Disconnect at any hop propagates to both ends to prevent hanging connections
 - **Web Dashboard** — React SPA for managing providers/keys, live logs, API Playground, and usage stats
+- **Model Hello Test** — One-click ⚡ `hello` probe: model names turn green/red in the Selected Models list
 - **SQLite Log Store** — System logs + request usage logs, filterable by key/model/provider/status/time
 - **Optional Admin Auth** — Password-protected dashboard
 - **Single Binary** — Go build with embedded frontend, no Node/Python runtime required
@@ -183,6 +184,28 @@ LLM Proxy natively speaks both OpenAI protocols and converts automatically when 
 **Clear on save**: Creating or updating a provider via `POST /api/providers` or `PUT /api/providers/:id` clears every model's discovered `protocol`, so the next request re-probes. This is intentional—editing a provider resets per-model discoveries.
 
 **Playground & Direct Test**: `POST /api/providers/:id/chat/completions` always sends `chat` from the UI. If the provider is `responses` (or unknown but probed as `responses`), the server converts the request to `responses` and transpile the response back to `chat` for the UI (`internal/proxy/models.go:150` + `internal/proxy/protocol.go:179/247/276`).
+
+### Model Hello Test
+
+In the provider editor, the **lightning (⚡) button** (next to **Auto Context**) sends a single minimal chat request to every selected model:
+
+```json
+POST /api/models/test-chat
+{
+  "models": ["gpt-4o", "deepseek-chat"],
+  "providerId": "my-provider",
+  "baseUrl": "https://api.example.com/v1",
+  "apiKey": "sk-...",
+  "protocol": ""
+}
+```
+
+- All **selected models** in the provider editor are tested (up to 100); the picker's search/filter only affects which model ids are shown, not which ones are probed.
+- The request uses the **current, possibly unsaved** form values; omitted fields fall back to the saved provider. Supplying `"protocol": ""` explicitly selects `Auto (probe on 404)`; leaving the field out inherits the saved provider's protocol (including per-model discoveries).
+- Each model gets one non-streaming `{"model":"<id>","messages":[{"role":"user","content":"hello"}],"max_tokens":32}` request over the normal forwarding path, so protocol conversion and 404 auto-probe apply as in real traffic. Probes run 6 at a time with a 20s per-model timeout.
+- The response is a per-model list of `{model, ok, status, durationMs, reply?, error?}`. The dashboard **colors each model name green/red** (hover the name for status, latency, reply/error details) — no icon column, no separate result list, and the model selection is **never changed automatically**.
+- Context/output inputs stay ~5 characters wide and display compact units (`128k`, `12.5k`, `1m`); the same suffixes are accepted on input while the stored values remain exact token counts.
+- Like group tests, probes do not trip the global circuit breaker; each request is still written to the system/request logs.
 
 **Stream conversion**:
 - `chat` chunk `delta.content` → `response.output_text.delta` + `response.created`/`output_item` events

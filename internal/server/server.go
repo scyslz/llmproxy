@@ -82,13 +82,20 @@ func Run(cfg *config.Manager, sysStore *logstore.SystemStore, reqStore *logstore
 		}
 	})
 
-	// --- Model Context Lookup ---
+	// --- Model Context Lookup & Hello Test ---
 	mux.HandleFunc("/api/models/lookup-context", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
 			http.Error(w, "Method not allowed", 405)
 			return
 		}
 		proxyApp.LookupModelContexts(w, r)
+	})
+	mux.HandleFunc("/api/models/test-chat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			http.Error(w, "Method not allowed", 405)
+			return
+		}
+		proxyApp.TestModelHello(w, r)
 	})
 
 	// --- Settings ---

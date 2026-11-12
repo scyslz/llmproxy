@@ -1248,6 +1248,306 @@ func dedupeNonEmpty(in []string) []string {
 	return out
 }
 
+// ---------------------------------------------------------------------------
+// Model "hello" test
+//
+// TestModelHello sends one minimal chat request ("hello") to each requested
+// model of a provider and reports which models actually answer. The provider
+// settings come from the request body (possibly unsaved dashboard edits) and
+// fall back to the saved provider when a field is left empty. It goes through
+// the same attemptProvider path as real traffic, so protocol conversion and
+// 404 auto-probing behave exactly as they do in production.
+// ---------------------------------------------------------------------------
+
+const (
+	maxHelloTestModels = 100
+	helloTestParallel  = 6
+	defaultHelloTestMS = 20000
+)
+
+type helloTestResult struct {
+	Model      string `json:"model"`
+	OK         bool   `json:"ok"`
+	Status     int    `json:"status"`
+	DurationMS int64  `json:"durationMs"`
+	Reply      string `json:"reply,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// TestModelHello 处理 POST /api/models/test-chat。
+func (a *App) TestModelHello(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Models            []string `json:"models"`
+		ProviderID        string   `json:"providerId"`
+		BaseURL           string   `json:"baseUrl"`
+		APIKey            string   `json:"apiKey"`
+		ChatEndpoint      string   `json:"chatEndpoint"`
+		ResponsesEndpoint string   `json:"responsesEndpoint"`
+		// Protocol is a pointer so callers can distinguish "not supplied"
+		// (inherit the saved provider) from an explicit "" (= Auto / probe).
+		Protocol  *string `json:"protocol"`
+		TimeoutMS int     `json:"timeoutMs"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "Invalid request body"})
+		return
+	}
+	models := dedupeNonEmpty(body.Models)
+	if len(models) == 0 {
+		writeJSON(w, 400, map[string]string{"error": "models is required"})
+		return
+	}
+	if len(models) > maxHelloTestModels {
+		writeJSON(w, 400, map[string]string{"error": "too many models (max " + itoa(maxHelloTestModels) + "); narrow the filter"})
+		return
+	}
+
+	// Saved provider fills in anything the (possibly unsaved) form omitted.
+	var saved *domain.Provider
+	cfg := a.Cfg.Get()
+	if id := strings.TrimSpace(body.ProviderID); id != "" {
+		for i := range cfg.Providers {
+			if cfg.Providers[i].ID == id {
+				saved = &cfg.Providers[i]
+				break
+			}
+		}
+	}
+	p := &Provider{
+		ID:                strings.TrimSpace(body.ProviderID),
+		BaseURL:           strings.TrimSpace(body.BaseURL),
+		APIKey:            strings.TrimSpace(body.APIKey),
+		ChatEndpoint:      strings.TrimSpace(body.ChatEndpoint),
+		ResponsesEndpoint: strings.TrimSpace(body.ResponsesEndpoint),
+	}
+	if body.Protocol != nil {
+		p.Protocol = strings.TrimSpace(*body.Protocol)
+	}
+	// Saved provider fills in anything the form omitted. A supplied (even
+	// empty) protocol always wins: the select's "Auto" means probe on 404.
+	modelProtocols := map[string]string{}
+	if saved != nil {
+		if p.BaseURL == "" {
+			p.BaseURL = saved.BaseURL
+		}
+		if p.APIKey == "" {
+			p.APIKey = saved.APIKey
+		}
+		if p.ChatEndpoint == "" {
+			p.ChatEndpoint = saved.ChatEndpoint
+		}
+		if p.ResponsesEndpoint == "" {
+			p.ResponsesEndpoint = saved.ResponsesEndpoint
+		}
+		inheritProtocol := body.Protocol == nil
+		if inheritProtocol {
+			p.Protocol = saved.Protocol
+			for _, m := range saved.Models {
+				if m.Protocol != "" {
+					modelProtocols[m.ID] = m.Protocol
+				}
+			}
+		}
+		p.Name = saved.Name
+		p.Concurrency = saved.Concurrency
+	}
+	if p.ID == "" {
+		p.ID = "hello-test"
+	}
+	if p.Name == "" {
+		p.Name = p.ID
+	}
+	if p.BaseURL == "" {
+		writeJSON(w, 400, map[string]string{"error": "Base URL is required to test models"})
+		return
+	}
+
+	timeoutMS := body.TimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = defaultHelloTestMS
+	}
+	if timeoutMS < 1000 {
+		timeoutMS = 1000
+	}
+	if timeoutMS > 120000 {
+		timeoutMS = 120000
+	}
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	batches := (len(models) + helloTestParallel - 1) / helloTestParallel
+	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(batches)*timeout+5*time.Second)
+	defer cancel()
+
+	results := make([]helloTestResult, len(models))
+	sem := make(chan struct{}, helloTestParallel)
+	var wg sync.WaitGroup
+	for i, model := range models {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(idx int, id string) {
+			defer wg.Done()
+			defer func() {
+				if rec := recover(); rec != nil {
+					results[idx] = helloTestResult{Model: id, Error: "test panicked: " + fmt.Sprint(rec)}
+				}
+				<-sem
+			}()
+			results[idx] = a.probeHello(ctx, p, id, modelProtocols[id], timeout)
+		}(i, model)
+	}
+	wg.Wait()
+
+	okCount := 0
+	for _, res := range results {
+		if res.OK {
+			okCount++
+		}
+	}
+	reqID := ShortID()
+	if orDefault(cfg.LogDetail, "basic") != "off" {
+		a.Logger.Log(logging.LevelInfo, "[Model Hello Test] "+p.Name+": "+itoa(okCount)+"/"+itoa(len(results))+" models answered", "proxy", reqID)
+	}
+	writeJSON(w, 200, results)
+}
+
+// probeHello 对单个模型发送一次最小 chat 请求并收集结果。p.Models 被限制为
+// 被测模型，避免 attemptProvider 把未知模型替换成 fallback 造成假阳性。
+func (a *App) probeHello(ctx context.Context, base *Provider, model, modelProto string, timeout time.Duration) helloTestResult {
+	cfg := a.Cfg.Get()
+	start := time.Now()
+	h := &handlerCtx{
+		start:     start,
+		origPath:  "/v1/chat/completions",
+		method:    "POST",
+		requestID: ShortID(),
+		cfg:       cfg,
+		logDetail: orDefault(cfg.LogDetail, "basic"),
+		logBody:   cfg.LogBody,
+		keyName:   "hello-test:" + base.ID,
+		reqModel:  model,
+	}
+	p := *base
+	p.Models = []domain.Model{{ID: model, Protocol: modelProto}}
+	p.DefaultModel = model
+	p.Timeout = timeout
+	h.proxyLog(a, logging.LevelInfo, "[Model Hello Test] POST /v1/chat/completions ("+p.Name+"/"+model+")")
+
+	body := map[string]interface{}{
+		"model":      model,
+		"messages":   []map[string]string{{"role": "user", "content": "hello"}},
+		"max_tokens": 32,
+		"stream":     false,
+	}
+	out := a.attemptProvider(h, &p, body, model, ctx)
+	res := helloTestResult{Model: model, Status: out.Status, DurationMS: time.Since(start).Milliseconds()}
+	if out.Aborted {
+		res.Error = "test cancelled"
+		h.proxyLog(a, logging.LevelWarn, "[Model Hello Test Aborted] "+p.Name+"/"+model+" ("+spanMs(h.start)+")")
+		return res
+	}
+	if out.Resp != nil {
+		raw, _ := io.ReadAll(io.LimitReader(out.Resp.Body, 64*1024))
+		out.Resp.Body.Close()
+		if out.Cancel != nil {
+			out.Cancel()
+		}
+		res.OK = true
+		res.Reply = extractHelloReply(raw)
+		h.proxyLog(a, logging.LevelInfo, "[Model Hello Test Complete] Status "+itoa(out.Status)+" ("+spanMs(h.start)+") -> "+p.Name+"/"+model)
+		a.logRequest(h, p.Name, out.CandModel, out.Status, 0, 0, 0, 0, false, "")
+		return res
+	}
+	res.Error = out.Reason
+	a.logRequest(h, p.Name, out.CandModel, out.Status, 0, 0, 0, 0, false, out.Reason)
+	h.proxyLog(a, logging.LevelWarn, "[Model Hello Test Failed] "+p.Name+"/"+model+": "+out.Reason)
+	return res
+}
+
+// extractHelloReply 尽力从 chat/responses（含 SSE）响应中取一小段回复文本，
+// 仅用于在界面上确认模型确实回了话；解析失败不影响测试成败判定。
+func extractHelloReply(raw []byte) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		return trimHelloReply(replyFromJSON([]byte(trimmed)))
+	}
+	if strings.Contains(trimmed, "data:") {
+		for _, line := range strings.Split(trimmed, "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if payload == "" || payload == "[DONE]" {
+				continue
+			}
+			if reply := replyFromJSON([]byte(payload)); reply != "" {
+				return trimHelloReply(reply)
+			}
+		}
+	}
+	return ""
+}
+
+func replyFromJSON(raw []byte) string {
+	var obj map[string]interface{}
+	if json.Unmarshal(raw, &obj) != nil {
+		return ""
+	}
+	if choices, ok := obj["choices"].([]interface{}); ok && len(choices) > 0 {
+		if c, ok := choices[0].(map[string]interface{}); ok {
+			if msg, ok := c["message"].(map[string]interface{}); ok {
+				if s, ok := msg["content"].(string); ok {
+					return s
+				}
+			}
+			if s, ok := c["text"].(string); ok {
+				return s
+			}
+			if delta, ok := c["delta"].(map[string]interface{}); ok {
+				if s, ok := delta["content"].(string); ok {
+					return s
+				}
+			}
+		}
+	}
+	if outputs, ok := obj["output"].([]interface{}); ok {
+		parts := []string{}
+		for _, o := range outputs {
+			om, ok := o.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if contents, ok := om["content"].([]interface{}); ok {
+				for _, c := range contents {
+					if cm, ok := c.(map[string]interface{}); ok {
+						if s, ok := cm["text"].(string); ok && s != "" {
+							parts = append(parts, s)
+						}
+					}
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " ")
+		}
+	}
+	if s, ok := obj["output_text"].(string); ok {
+		return s
+	}
+	return ""
+}
+
+func trimHelloReply(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	runes := []rune(s)
+	if len(runes) > 120 {
+		return string(runes[:120]) + "…"
+	}
+	return s
+}
+
 func jsonNumber(tok json.Token) (int, bool) {
 	switch n := tok.(type) {
 	case float64:

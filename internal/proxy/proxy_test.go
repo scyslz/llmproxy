@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -833,6 +834,188 @@ func TestParseContextLengthsJSON(t *testing.T) {
 			if got[k] != v {
 				t.Fatalf("parse(%q)[%q] = %+v, want %+v", c.in, k, got[k], v)
 			}
+		}
+	}
+}
+
+// newHelloTestApp builds a minimal App wired to a temp config and log store.
+func newHelloTestApp(t *testing.T) *App {
+	t.Helper()
+	tmp := t.TempDir()
+	cm, err := config.New(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysStore, err := logstore.OpenSystem(tmp + "/system.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqStore, err := logstore.OpenRequest(tmp+"/requests.db", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sysStore.Close(); reqStore.Close() })
+	return &App{
+		Cfg: cm, Breaker: circuit.NewBreaker(), Client: NewClient(),
+		Logger: logging.New(cm, sysStore), ReqLog: reqStore, Health: lazyhealth.New(),
+	}
+}
+
+func doHelloTest(t *testing.T, a *App, payload string) (int, []helloTestResult) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/models/test-chat", strings.NewReader(payload))
+	rec := httptest.NewRecorder()
+	a.TestModelHello(rec, req)
+	var results []helloTestResult
+	if rec.Code == http.StatusOK {
+		if err := json.Unmarshal(rec.Body.Bytes(), &results); err != nil {
+			t.Fatalf("decode results: %v, body=%s", err, rec.Body.String())
+		}
+	}
+	return rec.Code, results
+}
+
+func TestTestModelHello(t *testing.T) {
+	var mu sync.Mutex
+	seen := map[string]map[string]interface{}{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		model, _ := body["model"].(string)
+		mu.Lock()
+		seen[model] = body
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch model {
+		case "bad-model":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"model not found"}`))
+		default:
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"Hi there!"}}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := newHelloTestApp(t)
+	payload, _ := json.Marshal(map[string]interface{}{
+		"models":  []string{"good-1", "bad-model", "good-2", "good-1"},
+		"baseUrl": srv.URL, "apiKey": "k",
+	})
+	code, results := doHelloTest(t, a, string(payload))
+	if code != http.StatusOK {
+		t.Fatalf("status = %d, body not decoded", code)
+	}
+	if len(results) != 3 {
+		t.Fatalf("results len = %d, want 3 deduped models: %+v", len(results), results)
+	}
+	for _, res := range results {
+		switch res.Model {
+		case "good-1", "good-2":
+			if !res.OK || res.Status != 200 || res.Reply != "Hi there!" {
+				t.Fatalf("good result wrong: %+v", res)
+			}
+		case "bad-model":
+			if res.OK || res.Status != 404 {
+				t.Fatalf("bad result wrong: %+v", res)
+			}
+		default:
+			t.Fatalf("unexpected model %q", res.Model)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, model := range []string{"good-1", "good-2"} {
+		body := seen[model]
+		if body == nil {
+			t.Fatalf("no request sent for %s", model)
+		}
+		msgs, ok := body["messages"].([]interface{})
+		if !ok || len(msgs) != 1 {
+			t.Fatalf("%s messages = %v", model, body["messages"])
+		}
+		msg := msgs[0].(map[string]interface{})
+		if msg["content"] != "hello" || body["stream"] != false || body["max_tokens"] != float64(32) {
+			t.Fatalf("%s payload is not a minimal hello: %v", model, body)
+		}
+	}
+	if a.Breaker.InCooldown("hello-test", scopeChat) {
+		t.Fatal("hello test must not trip the global breaker")
+	}
+}
+
+func TestTestModelHelloValidation(t *testing.T) {
+	a := newHelloTestApp(t)
+	if code, _ := doHelloTest(t, a, `{"models":[]}`); code != http.StatusBadRequest {
+		t.Fatalf("empty models status = %d", code)
+	}
+	if code, _ := doHelloTest(t, a, `{"models":["m"]}`); code != http.StatusBadRequest {
+		t.Fatalf("missing baseUrl status = %d", code)
+	}
+	models := make([]string, maxHelloTestModels+1)
+	for i := range models {
+		models[i] = "m" + itoa(i)
+	}
+	payload, _ := json.Marshal(map[string]interface{}{"models": models, "baseUrl": "http://127.0.0.1:1"})
+	if code, _ := doHelloTest(t, a, string(payload)); code != http.StatusBadRequest {
+		t.Fatalf("too many models status = %d", code)
+	}
+}
+
+func TestTestModelHelloUsesSavedProviderAndForm(t *testing.T) {
+	var mu sync.Mutex
+	paths := []string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/custom/chat" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"output":[{"content":[{"type":"output_text","text":"hello back"}]}]}`))
+	}))
+	defer srv.Close()
+
+	a := newHelloTestApp(t)
+	_ = a.Cfg.Update(func(c *domain.Config) {
+		c.Providers = []domain.Provider{{
+			ID: "saved-p", Name: "Saved", BaseURL: srv.URL, APIKey: "saved-key",
+			Models: domain.Models("m"), ChatEndpoint: "/custom/chat",
+		}}
+	})
+	// Empty baseUrl/apiKey/chatEndpoint fall back to the saved provider.
+	code, results := doHelloTest(t, a, `{"models":["m"],"providerId":"saved-p"}`)
+	if code != http.StatusOK || len(results) != 1 || !results[0].OK {
+		t.Fatalf("saved fallback failed: code=%d results=%+v", code, results)
+	}
+	if results[0].Reply != "hello back" {
+		t.Fatalf("responses reply not extracted: %+v", results[0])
+	}
+	// An explicit form protocol overrides the saved one, so "responses" is sent
+	// to /responses (which the stub 404s) instead of the saved chat endpoint.
+	code, results = doHelloTest(t, a, `{"models":["m"],"providerId":"saved-p","protocol":"responses"}`)
+	if code != http.StatusOK || len(results) != 1 || results[0].OK {
+		t.Fatalf("form protocol override failed: code=%d results=%+v", code, results)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(paths) == 0 || paths[0] != "/custom/chat" || paths[len(paths)-1] != "/v1/responses" {
+		t.Fatalf("unexpected upstream paths: %v", paths)
+	}
+}
+
+func TestExtractHelloReply(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`{"choices":[{"message":{"content":"Hello world"}}]}`, "Hello world"},
+		{`{"output":[{"content":[{"text":"From responses"}]}]}`, "From responses"},
+		{"data: {\"choices\":[{\"delta\":{\"content\":\"S\"}}]}\n\ndata: [DONE]\n\n", "S"},
+		{`{"output_text":"short"}`, "short"},
+		{"not json", ""},
+	}
+	for _, c := range cases {
+		if got := extractHelloReply([]byte(c.in)); got != c.want {
+			t.Fatalf("extractHelloReply(%q) = %q, want %q", c.in, got, c.want)
 		}
 	}
 }
