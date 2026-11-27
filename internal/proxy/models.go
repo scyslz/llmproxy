@@ -97,12 +97,17 @@ func (a *App) HandleModelByID(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
 	id = strings.Trim(id, "/")
 	cands, _, _ := a.selectCandidates(cfg, apiKey, nil)
-	var found *domain.Model
-	for _, p := range cands {
-		if m := p.ModelByID(id); m != nil {
-			found = m
-			break
+	find := func(modelID string) *domain.Model {
+		for _, p := range cands {
+			if m := p.ModelByID(modelID); m != nil {
+				return m
+			}
 		}
+		return nil
+	}
+	found := find(id)
+	if found == nil && strings.HasPrefix(strings.ToLower(id), "claude-") {
+		found = find(id[len("claude-"):])
 	}
 	if found == nil {
 		if anthropic {
@@ -114,7 +119,7 @@ func (a *App) HandleModelByID(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UnixMilli()
 	if anthropic {
-		writeJSON(w, 200, anthropicModelItem(found.ID, now))
+		writeJSON(w, 200, anthropicModelItem(id, now))
 		return
 	}
 	writeJSON(w, 200, modelItem(found.ID, found.ContextLength, found.MaxOutputTokens, now))
@@ -140,6 +145,45 @@ func wantsAnthropicModels(r *http.Request) bool {
 	return strings.EqualFold(r.URL.Query().Get("beta"), "true")
 }
 
+// anthropicVisibleModelID 为 Claude Code 的网关模型发现生成对外 ID。
+// Claude Code 只保留 id 中含 "claude" 或 "anthropic" 的条目，因此对不含
+// 关键字的自定义模型默认加 "claude-" 前缀；已含关键字则原样返回。
+func anthropicVisibleModelID(id string) string {
+	lower := strings.ToLower(id)
+	if strings.Contains(lower, "claude") || strings.Contains(lower, "anthropic") {
+		return id
+	}
+	return "claude-" + id
+}
+
+// resolveClaudeModelAlias 把 Claude 客户端发来的 "claude-<real>" 还原为
+// 配置里的真实模型 ID。优先精确匹配，只有剥掉前缀后能命中已配置模型时
+// 才剥离，避免误伤真实的 claude-* 上游模型。
+func resolveClaudeModelAlias(cands []*Provider, model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return model
+	}
+	has := func(id string) bool {
+		for _, p := range cands {
+			if p.HasModel(id) {
+				return true
+			}
+		}
+		return false
+	}
+	if has(model) {
+		return model
+	}
+	if strings.HasPrefix(strings.ToLower(model), "claude-") {
+		stripped := model[len("claude-"):]
+		if stripped != "" && has(stripped) {
+			return stripped
+		}
+	}
+	return model
+}
+
 func anthropicModelItem(id string, createdMillis int64) map[string]interface{} {
 	return map[string]interface{}{
 		"type":         "model",
@@ -161,15 +205,21 @@ func writeAnthropicModelList(w http.ResponseWriter, r *http.Request, items []map
 	}
 	all := make([]anthropicModel, 0, len(items))
 	now := time.Now().UnixMilli()
+	seen := make(map[string]bool, len(items))
 	for _, item := range items {
 		id, _ := item["id"].(string)
 		if id == "" {
 			continue
 		}
+		visible := anthropicVisibleModelID(id)
+		if seen[visible] {
+			continue
+		}
+		seen[visible] = true
 		all = append(all, anthropicModel{
 			Type:        "model",
-			ID:          id,
-			DisplayName: id,
+			ID:          visible,
+			DisplayName: visible,
 			CreatedAt:   time.UnixMilli(now).UTC().Format(time.RFC3339),
 		})
 	}

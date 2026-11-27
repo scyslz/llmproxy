@@ -271,3 +271,61 @@ func TestClaudeInboundStreamFromResponses(t *testing.T) {
 		t.Fatalf("text lost:\n%s", body)
 	}
 }
+
+func TestClaudeInboundStripsAutoModelPrefix(t *testing.T) {
+	var gotModel string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(b, &body)
+		gotModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"cn:deepseek-v4-pro","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	cfg := providerConfig(srv.URL, "chat")
+	cfg.Providers[0].Models = []domain.Model{{ID: "cn:deepseek-v4-pro"}}
+	cfg.Providers[0].DefaultModel = "cn:deepseek-v4-pro"
+	a := newInboundTestApp(t, cfg)
+
+	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-cn:deepseek-v4-pro","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("x-api-key", "client-key")
+	rec := httptest.NewRecorder()
+	a.HandleProxy(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotModel != "cn:deepseek-v4-pro" {
+		t.Fatalf("upstream model = %q, want cn:deepseek-v4-pro", gotModel)
+	}
+}
+
+func TestClaudeInboundKeepsRealClaudeModel(t *testing.T) {
+	var gotModel string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(b, &body)
+		gotModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"claude-3-5-sonnet","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer srv.Close()
+
+	cfg := providerConfig(srv.URL, "chat")
+	cfg.Providers[0].Models = []domain.Model{{ID: "claude-3-5-sonnet"}}
+	cfg.Providers[0].DefaultModel = "claude-3-5-sonnet"
+	a := newInboundTestApp(t, cfg)
+
+	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude-3-5-sonnet","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("x-api-key", "client-key")
+	rec := httptest.NewRecorder()
+	a.HandleProxy(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotModel != "claude-3-5-sonnet" {
+		t.Fatalf("real claude model must not be stripped, got %q", gotModel)
+	}
+}

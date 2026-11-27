@@ -500,6 +500,15 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	if model, ok := reqBody["model"].(string); ok {
 		h.reqModel = model
 	}
+	// Claude 客户端从 /v1/models 拿到的是自动加前缀的可见 ID；转发上游前
+	// 还原为配置里的真实模型名。
+	if h.reqModel != "" {
+		if resolved := resolveClaudeModelAlias(cands, h.reqModel); resolved != h.reqModel {
+			h.proxyLog(a, logging.LevelInfo, "[API Proxy] Model alias '"+h.reqModel+"' -> '"+resolved+"'")
+			h.reqModel = resolved
+			reqBody["model"] = resolved
+		}
+	}
 	origModel := h.reqModel
 
 	if !isConvertPath(h.origPath) {

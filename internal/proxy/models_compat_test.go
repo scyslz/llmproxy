@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"llmproxy/internal/domain"
@@ -92,5 +93,33 @@ func TestModelByIDAnthropicShape(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec2.Body.Bytes(), &errBody); err != nil || errBody.Type != "error" {
 		t.Fatalf("anthropic error shape wrong: %s", rec2.Body.String())
+	}
+}
+
+func TestModelsAnthropicAddsClaudePrefix(t *testing.T) {
+	cfg := providerConfig("http://127.0.0.1:1", "chat")
+	cfg.Providers[0].Models = []domain.Model{{ID: "cn:deepseek-v4-pro"}, {ID: "claude-3-5-sonnet"}, {ID: "my-anthropic-proxy"}}
+	a := newInboundTestApp(t, cfg)
+
+	req := httptest.NewRequest("GET", "/v1/models", nil)
+	req.Header.Set("anthropic-version", "2023-06-01")
+	rec := httptest.NewRecorder()
+	a.HandleModels(rec, req)
+	body := rec.Body.String()
+	for _, want := range []string{`"claude-cn:deepseek-v4-pro"`, `"claude-3-5-sonnet"`, `"my-anthropic-proxy"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %s in %s", want, body)
+		}
+	}
+	if strings.Contains(body, `"id":"claude-my-anthropic-proxy"`) {
+		t.Fatalf("already-anthropic id must not be prefixed: %s", body)
+	}
+
+	// OpenAI 客户端仍看到真实 ID。
+	req2 := httptest.NewRequest("GET", "/v1/models", nil)
+	rec2 := httptest.NewRecorder()
+	a.HandleModels(rec2, req2)
+	if !strings.Contains(rec2.Body.String(), `"id":"cn:deepseek-v4-pro"`) {
+		t.Fatalf("openai view must keep real id: %s", rec2.Body.String())
 	}
 }

@@ -197,6 +197,12 @@ func Run(cfg *config.Manager, sysStore *logstore.SystemStore, reqStore *logstore
 	mux.HandleFunc("/v1/messages", proxyApp.HandleProxy)
 	mux.HandleFunc("/messages", proxyApp.HandleProxy)
 	mux.HandleFunc("/v1/", proxyApp.HandleProxy)
+
+	// Anthropic 专用前缀：客户端无法追加 query 参数时，把
+	// ANTHROPIC_BASE_URL 设为 http://host:3000/anthropic 即可强制
+	// Anthropic 语义（/v1/models 返回 Anthropic 结构）。
+	registerAnthropicAliases(mux, "/anthropic", proxyApp)
+	registerAnthropicAliases(mux, "/claude", proxyApp)
 	mux.HandleFunc("/chat/completions", proxyApp.HandleProxy)
 	mux.HandleFunc("/responses", proxyApp.HandleProxy)
 	mux.HandleFunc("/v1/responses", proxyApp.HandleProxy)
@@ -284,3 +290,26 @@ func adminAuthMiddleware(next http.Handler, adm *auth.Admin, cfg *config.Manager
 }
 
 var adminExempt = []string{"/api/admin/login", "/api/admin/logout", "/api/admin/status"}
+
+// registerAnthropicAliases 注册 <prefix>/v1/* 别名，并在转发前注入
+// anthropic-version，使共享的 /v1/models 稳定返回 Anthropic 结构。
+func registerAnthropicAliases(mux *http.ServeMux, prefix string, app *proxy.App) {
+	wrap := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			r2 := r.Clone(r.Context())
+			u := *r.URL
+			u.Path = strings.TrimPrefix(r.URL.Path, prefix)
+			if u.Path == "" {
+				u.Path = "/"
+			}
+			r2.URL = &u
+			r2.Header.Set("anthropic-version", "2023-06-01")
+			h(w, r2)
+		}
+	}
+	mux.HandleFunc(prefix+"/v1/models", wrap(app.HandleModels))
+	mux.HandleFunc(prefix+"/v1/models/", wrap(app.HandleModelByID))
+	mux.HandleFunc(prefix+"/v1/messages/count_tokens", wrap(app.HandleCountTokens))
+	mux.HandleFunc(prefix+"/v1/messages", wrap(app.HandleProxy))
+	mux.HandleFunc(prefix+"/v1/", wrap(app.HandleProxy))
+}
