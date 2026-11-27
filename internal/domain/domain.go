@@ -70,7 +70,7 @@ func SanitizeModels(in []Model) []Model {
 			m.MaxOutputTokens = 0
 		}
 		switch m.Protocol {
-		case "chat", "responses":
+		case "chat", "responses", "claude":
 		default:
 			m.Protocol = ""
 		}
@@ -91,10 +91,12 @@ type Provider struct {
 	Timeout           int     `json:"timeout,omitempty"`     // upstream request timeout in ms, 0 or unset = none
 	ChatEndpoint      string  `json:"chatEndpoint,omitempty"`
 	ResponsesEndpoint string  `json:"responsesEndpoint,omitempty"`
+	MessagesEndpoint  string  `json:"messagesEndpoint,omitempty"`
 	DefaultModel      string  `json:"defaultModel,omitempty"`
-	// Protocol is the provider-wide default: chat (/v1/chat/completions) or
-	// responses (/v1/responses). Empty means unknown; each model can override it
-	// through Model.Protocol, which the 404 probe fills in automatically.
+	// Protocol is the provider-wide default: chat (/v1/chat/completions),
+	// responses (/v1/responses) or claude (/v1/messages). Empty means unknown;
+	// each model can override it through Model.Protocol, which the 404 probe
+	// fills in automatically.
 	Protocol string `json:"protocol,omitempty"`
 }
 

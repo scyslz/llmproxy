@@ -21,12 +21,17 @@ import (
 // HandleModels 处理 /v1/models（绑定语义与 /v1/* 共享）。
 func (a *App) HandleModels(w http.ResponseWriter, r *http.Request) {
 	cfg := a.Cfg.Get()
-	apiKey := auth.ExtractBearer(r.Header.Get("Authorization"))
+	apiKey := extractClientKey(r)
 	reqID := ShortID()
+	anthropic := wantsAnthropicModels(r)
 
 	if ok, clientIP, _ := authorizeRequest(cfg, r, apiKey); !ok {
 		a.Logger.Log(logging.LevelWarn, "Unauthorized /v1/models request from "+clientIP+". Invalid or missing key.", "proxy", reqID)
-		writeJSON(w, 401, map[string]string{"error": "Unauthorized: Invalid virtual key"})
+		if anthropic {
+			writeInboundError(w, 401, protoClaude, "Unauthorized: Invalid virtual key")
+		} else {
+			writeJSON(w, 401, map[string]string{"error": "Unauthorized: Invalid virtual key"})
+		}
 		return
 	}
 
@@ -61,10 +66,154 @@ func (a *App) HandleModels(w http.ResponseWriter, r *http.Request) {
 	for _, m := range models {
 		data = append(data, modelItem(m, ctxLens[m], maxOuts[m], now))
 	}
+	if anthropic {
+		writeAnthropicModelList(w, r, data)
+		return
+	}
 	writeJSON(w, 200, map[string]interface{}{
 		"object": "list",
 		"data":   data,
 	})
+}
+
+// HandleModelByID 兼容 Anthropic 的 GET /v1/models/{model_id}。
+func (a *App) HandleModelByID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	cfg := a.Cfg.Get()
+	apiKey := extractClientKey(r)
+	anthropic := wantsAnthropicModels(r)
+	if ok, clientIP, _ := authorizeRequest(cfg, r, apiKey); !ok {
+		a.Logger.Log(logging.LevelWarn, "Unauthorized /v1/models request from "+clientIP+". Invalid or missing key.", "proxy", ShortID())
+		if anthropic {
+			writeInboundError(w, 401, protoClaude, "Unauthorized: Invalid virtual key")
+		} else {
+			writeJSON(w, 401, map[string]string{"error": "Unauthorized: Invalid virtual key"})
+		}
+		return
+	}
+	id := strings.TrimPrefix(r.URL.Path, "/v1/models/")
+	id = strings.Trim(id, "/")
+	cands, _, _ := a.selectCandidates(cfg, apiKey, nil)
+	var found *domain.Model
+	for _, p := range cands {
+		if m := p.ModelByID(id); m != nil {
+			found = m
+			break
+		}
+	}
+	if found == nil {
+		if anthropic {
+			writeInboundError(w, 404, protoClaude, "model not found: "+id)
+		} else {
+			writeJSON(w, 404, map[string]string{"error": "model not found: " + id})
+		}
+		return
+	}
+	now := time.Now().UnixMilli()
+	if anthropic {
+		writeJSON(w, 200, anthropicModelItem(found.ID, now))
+		return
+	}
+	writeJSON(w, 200, modelItem(found.ID, found.ContextLength, found.MaxOutputTokens, now))
+}
+
+// extractClientKey 同时接受 OpenAI 的 Authorization 和 Anthropic 的 x-api-key。
+func extractClientKey(r *http.Request) string {
+	if k := auth.ExtractBearer(r.Header.Get("Authorization")); k != "" {
+		return k
+	}
+	return strings.TrimSpace(r.Header.Get("x-api-key"))
+}
+
+// wantsAnthropicModels 判断 /v1/models 调用方是否期望 Anthropic 响应结构。
+// Claude Code 及 Anthropic SDK 会带 anthropic-version 或 x-api-key。
+func wantsAnthropicModels(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get("anthropic-version")) != "" {
+		return true
+	}
+	if strings.TrimSpace(r.Header.Get("x-api-key")) != "" && auth.ExtractBearer(r.Header.Get("Authorization")) == "" {
+		return true
+	}
+	return strings.EqualFold(r.URL.Query().Get("beta"), "true")
+}
+
+func anthropicModelItem(id string, createdMillis int64) map[string]interface{} {
+	return map[string]interface{}{
+		"type":         "model",
+		"id":           id,
+		"display_name": id,
+		"created_at":   time.UnixMilli(createdMillis).UTC().Format(time.RFC3339),
+	}
+}
+
+// writeAnthropicModelList 输出 Anthropic /v1/models 结构，并支持
+// limit / after_id 这两个官方分页参数。
+func writeAnthropicModelList(w http.ResponseWriter, r *http.Request, items []map[string]interface{}) {
+	// items[0] 可能是 OpenAI 形状的 auto，这里统一重建。
+	type anthropicModel struct {
+		Type        string `json:"type"`
+		ID          string `json:"id"`
+		DisplayName string `json:"display_name"`
+		CreatedAt   string `json:"created_at"`
+	}
+	all := make([]anthropicModel, 0, len(items))
+	now := time.Now().UnixMilli()
+	for _, item := range items {
+		id, _ := item["id"].(string)
+		if id == "" {
+			continue
+		}
+		all = append(all, anthropicModel{
+			Type:        "model",
+			ID:          id,
+			DisplayName: id,
+			CreatedAt:   time.UnixMilli(now).UTC().Format(time.RFC3339),
+		})
+	}
+
+	afterID := strings.TrimSpace(r.URL.Query().Get("after_id"))
+	beforeID := strings.TrimSpace(r.URL.Query().Get("before_id"))
+	if afterID != "" {
+		for i := range all {
+			if all[i].ID == afterID {
+				all = all[i+1:]
+				break
+			}
+		}
+	}
+	if beforeID != "" {
+		for i := range all {
+			if all[i].ID == beforeID {
+				all = all[:i]
+				break
+			}
+		}
+	}
+	limit := 20
+	if v := strings.TrimSpace(r.URL.Query().Get("limit")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	hasMore := len(all) > limit
+	if hasMore {
+		all = all[:limit]
+	}
+	resp := map[string]interface{}{
+		"data":     all,
+		"has_more": hasMore,
+	}
+	if len(all) > 0 {
+		resp["first_id"] = all[0].ID
+		resp["last_id"] = all[len(all)-1].ID
+	} else {
+		resp["first_id"] = nil
+		resp["last_id"] = nil
+	}
+	writeJSON(w, 200, resp)
 }
 
 // autoModelLimits 返回 auto 别名对应模型的上下文/输出限制。
@@ -1283,6 +1432,7 @@ func (a *App) TestModelHello(w http.ResponseWriter, r *http.Request) {
 		APIKey            string   `json:"apiKey"`
 		ChatEndpoint      string   `json:"chatEndpoint"`
 		ResponsesEndpoint string   `json:"responsesEndpoint"`
+		MessagesEndpoint  string   `json:"messagesEndpoint"`
 		// Protocol is a pointer so callers can distinguish "not supplied"
 		// (inherit the saved provider) from an explicit "" (= Auto / probe).
 		Protocol  *string `json:"protocol"`
@@ -1319,6 +1469,7 @@ func (a *App) TestModelHello(w http.ResponseWriter, r *http.Request) {
 		APIKey:            strings.TrimSpace(body.APIKey),
 		ChatEndpoint:      strings.TrimSpace(body.ChatEndpoint),
 		ResponsesEndpoint: strings.TrimSpace(body.ResponsesEndpoint),
+		MessagesEndpoint:  strings.TrimSpace(body.MessagesEndpoint),
 	}
 	if body.Protocol != nil {
 		p.Protocol = strings.TrimSpace(*body.Protocol)
@@ -1338,6 +1489,9 @@ func (a *App) TestModelHello(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.ResponsesEndpoint == "" {
 			p.ResponsesEndpoint = saved.ResponsesEndpoint
+		}
+		if p.MessagesEndpoint == "" {
+			p.MessagesEndpoint = saved.MessagesEndpoint
 		}
 		inheritProtocol := body.Protocol == nil
 		if inheritProtocol {

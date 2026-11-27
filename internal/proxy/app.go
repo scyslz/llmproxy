@@ -66,6 +66,7 @@ type handlerCtx struct {
 	reqModel      string
 	upstreamModel string
 	userAgent     string
+	anthropicBeta string
 	degradedFrom  []string
 	timedOut      bool
 	lastStatus    int
@@ -100,6 +101,7 @@ func ProviderFromDomain(p *domain.Provider) *Provider {
 		Models:            p.Models,
 		ChatEndpoint:      p.ChatEndpoint,
 		ResponsesEndpoint: p.ResponsesEndpoint,
+		MessagesEndpoint:  p.MessagesEndpoint,
 		DefaultModel:      p.DefaultModel,
 		Protocol:          p.Protocol,
 		Timeout:           time.Duration(p.Timeout) * time.Millisecond,
@@ -284,8 +286,11 @@ func (a *App) attemptProvider(h *handlerCtx, p *Provider, reqBody map[string]int
 	targetURL := buildTargetURL(p, target)
 	sub := targetSubPath(target)
 	cfgPath := p.ChatEndpoint
-	if target == protoResponses {
+	switch target {
+	case protoResponses:
 		cfgPath = p.ResponsesEndpoint
+	case protoClaude:
+		cfgPath = p.MessagesEndpoint
 	}
 	realPath := cfgPath
 	if realPath == "" {
@@ -308,7 +313,7 @@ func (a *App) attemptProvider(h *handlerCtx, p *Provider, reqBody map[string]int
 	}
 
 	sem := a.Sem(p.ID, p.Concurrency)
-	res, cancelFn, aborted, reason, status, timeoutErr := a.forwardOnce(h, p, attemptBody, targetURL, clientCtx, sem)
+	res, cancelFn, aborted, reason, status, timeoutErr := a.forwardOnce(h, p, attemptBody, targetURL, clientCtx, sem, target)
 	if aborted {
 		return AttemptResult{Aborted: true, Inbound: inbound, Target: target, CandModel: candModel}
 	}
@@ -344,7 +349,7 @@ func (a *App) attemptProvider(h *handlerCtx, p *Provider, reqBody map[string]int
 					h.proxyLog(a, logging.LevelInfo, "[API Proxy Request Body] "+string(b))
 				}
 			}
-			res2, cancel2, ab2, rs2, st2, te2 := a.forwardOnce(h, p, convBody, probeURL, clientCtx, sem)
+			res2, cancel2, ab2, rs2, st2, te2 := a.forwardOnce(h, p, convBody, probeURL, clientCtx, sem, flipped)
 			if ab2 {
 				return AttemptResult{Aborted: true, Inbound: inbound, Target: flipped, CandModel: candModel}
 			}
@@ -422,14 +427,19 @@ func (a *App) ProbeChat(ctx context.Context, p *Provider, model string, fromGrou
 
 // HandleProxy 处理 /v1/* 的通用转发（候选链降级 + 熔断 + 流式回传）。
 func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
+	apiKey := auth.ExtractBearer(r.Header.Get("Authorization"))
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
 	h := &handlerCtx{
-		start:     time.Now(),
-		origPath:  r.URL.Path,
-		method:    r.Method,
-		requestID: ShortID(),
-		cfg:       a.Cfg.Get(),
-		apiKey:    auth.ExtractBearer(r.Header.Get("Authorization")),
-		userAgent: r.Header.Get("User-Agent"),
+		start:         time.Now(),
+		origPath:      r.URL.Path,
+		method:        r.Method,
+		requestID:     ShortID(),
+		cfg:           a.Cfg.Get(),
+		apiKey:        apiKey,
+		userAgent:     r.Header.Get("User-Agent"),
+		anthropicBeta: r.Header.Get("anthropic-beta"),
 	}
 	h.logDetail = orDefault(h.cfg.LogDetail, "basic")
 	h.logBody = h.cfg.LogBody
@@ -445,19 +455,20 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		limitBytes := limit * 1024 * 1024
 		data, err := io.ReadAll(io.LimitReader(r.Body, limitBytes+1))
+		inbound := inboundProtocol(h.origPath)
 		if err != nil {
-			writeJSON(w, 400, map[string]string{"error": "Invalid request body"})
+			writeInboundError(w, 400, inbound, "Invalid request body")
 			return
 		}
 		if int64(len(data)) > limitBytes {
-			writeJSON(w, 413, map[string]string{"error": "Request body too large"})
+			writeInboundError(w, 413, inbound, "Request body too large")
 			return
 		}
 		rawBody = data
 		if len(data) > 0 {
 			if err := json.Unmarshal(data, &reqBody); err != nil {
 				if isConvertPath(h.origPath) {
-					writeJSON(w, 400, map[string]string{"error": "Invalid JSON body"})
+					writeInboundError(w, 400, inboundProtocol(h.origPath), "Invalid JSON body")
 					return
 				}
 				reqBody = nil
@@ -470,7 +481,7 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	ok, clientIP, _ := authorizeRequest(h.cfg, r, h.apiKey)
 	if !ok {
 		a.Logger.Log(logging.LevelError, "Virtual key validation failed for request to "+h.origPath+" from "+clientIP, "proxy", h.requestID)
-		writeJSON(w, 401, map[string]string{"error": "Unauthorized: Invalid or missing virtual key"})
+		writeInboundError(w, 401, inboundProtocol(h.origPath), "Unauthorized: Invalid or missing virtual key")
 		return
 	}
 	if h.cfg.EnableVirtualKey && len(h.cfg.Keys) == 0 && !keyMatched(h.cfg, h.apiKey) && !auth.IPAllowed(clientIP, h.cfg.AllowedIPs) {
@@ -482,7 +493,7 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		msg := "No active provider enabled or allowed for request to " + h.origPath
 		h.proxyLog(a, logging.LevelError, msg)
 		a.logRequest(h, "", h.reqModel, 503, 0, 0, 0, 0, false, msg)
-		writeJSON(w, 503, map[string]string{"error": "Service Unavailable: No provider enabled/authorized"})
+		writeInboundError(w, 503, inboundProtocol(h.origPath), "Service Unavailable: No provider enabled/authorized")
 		return
 	}
 
@@ -582,7 +593,7 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	if !h.failureLogged {
 		a.logRequest(h, h.lastProvider, h.reqModel, status, 0, 0, 0, 0, false, last)
 	}
-	writeJSON(w, status, map[string]string{"error": errMsg})
+	writeInboundError(w, status, inboundProtocol(h.origPath), errMsg)
 }
 
 func (a *App) handlePassthrough(w http.ResponseWriter, r *http.Request, h *handlerCtx, cands []*Provider, fromGroup bool, rawBody []byte) {
@@ -730,7 +741,7 @@ func (a *App) handlePassthrough(w http.ResponseWriter, r *http.Request, h *handl
 
 // forwardOnce 对单个 provider 发起请求。res 非空表示成功；cancelFn 需在
 // resp.Body 读取完毕后调用（推迟取消，避免流式响应被提前中断）。
-func (a *App) forwardOnce(h *handlerCtx, p *Provider, candBody map[string]interface{}, targetURL string, clientCtx context.Context, sem *Semaphore) (res *http.Response, cancelFn context.CancelFunc, aborted bool, reason string, status int, timeoutErr bool) {
+func (a *App) forwardOnce(h *handlerCtx, p *Provider, candBody map[string]interface{}, targetURL string, clientCtx context.Context, sem *Semaphore, target string) (res *http.Response, cancelFn context.CancelFunc, aborted bool, reason string, status int, timeoutErr bool) {
 	if sem != nil {
 		sem.Acquire()
 		defer sem.Release()
@@ -747,7 +758,18 @@ func (a *App) forwardOnce(h *handlerCtx, p *Provider, candBody map[string]interf
 	hdr := http.Header{}
 	hdr.Set("Content-Type", "application/json")
 	if p.APIKey != "" {
-		hdr.Set("Authorization", "Bearer "+p.APIKey)
+		if target == protoClaude {
+			hdr.Set("x-api-key", p.APIKey)
+			hdr.Set("Authorization", "Bearer "+p.APIKey)
+		} else {
+			hdr.Set("Authorization", "Bearer "+p.APIKey)
+		}
+	}
+	if target == protoClaude {
+		hdr.Set("anthropic-version", "2023-06-01")
+		if h.anthropicBeta != "" {
+			hdr.Set("anthropic-beta", h.anthropicBeta)
+		}
 	}
 	if h.userAgent != "" {
 		hdr.Set("User-Agent", h.userAgent)

@@ -5,7 +5,7 @@ export interface Model {
   id: string;
   contextLength?: number;
   maxOutputTokens?: number;
-  protocol?: "chat" | "responses";
+  protocol?: "chat" | "responses" | "claude";
 }
 
 export interface Provider {
@@ -18,9 +18,10 @@ export interface Provider {
   concurrency?: number;
   chatEndpoint?: string;
   responsesEndpoint?: string;
+  messagesEndpoint?: string;
   defaultModel?: string;
   // protocol is the provider-wide default; Model.protocol overrides it.
-  protocol?: "chat" | "responses";
+  protocol?: "chat" | "responses" | "claude";
 }
 
 export interface VirtualKey {

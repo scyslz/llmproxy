@@ -16,10 +16,13 @@ import (
 const (
 	protoChat      = "chat"
 	protoResponses = "responses"
+	protoClaude    = "claude"
 )
 
 func isConvertPath(path string) bool {
-	return strings.HasSuffix(path, "/chat/completions") || strings.HasSuffix(path, "/responses")
+	return strings.HasSuffix(path, "/chat/completions") ||
+		strings.HasSuffix(path, "/responses") ||
+		strings.HasSuffix(path, "/messages")
 }
 
 func buildPassthroughURL(base, origPath string) string {
@@ -40,6 +43,9 @@ func inboundProtocol(path string) string {
 	if strings.HasSuffix(path, "/v1/responses") || strings.HasSuffix(path, "/responses") {
 		return protoResponses
 	}
+	if strings.HasSuffix(path, "/v1/messages") || strings.HasSuffix(path, "/messages") {
+		return protoClaude
+	}
 	return protoChat
 }
 
@@ -55,19 +61,26 @@ func (p *Provider) upstreamProtocol(model string) (proto string, known bool) {
 }
 
 func targetSubPath(proto string) string {
-	if proto == protoResponses {
+	switch proto {
+	case protoResponses:
 		return "/responses"
+	case protoClaude:
+		return "/messages"
+	default:
+		return "/chat/completions"
 	}
-	return "/chat/completions"
 }
 
 // buildTargetURL 根据协议构造上游 URL（等价于 ResolveTargetURL 但使用目标协议子路径）。
 func buildTargetURL(p *Provider, proto string) string {
 	base := strings.TrimRight(p.BaseURL, "/")
 	var configured string
-	if proto == protoResponses {
+	switch proto {
+	case protoResponses:
 		configured = strings.TrimSpace(p.ResponsesEndpoint)
-	} else {
+	case protoClaude:
+		configured = strings.TrimSpace(p.MessagesEndpoint)
+	default:
 		configured = strings.TrimSpace(p.ChatEndpoint)
 	}
 	if configured != "" {
@@ -97,6 +110,40 @@ func convertRequestBody(inbound, target string, body map[string]interface{}) (ma
 	if err != nil {
 		return nil, err
 	}
+
+	// Claude 入站：先转成 Chat Completions，再按目标协议继续转换。
+	if inbound == protoClaude {
+		var req convert.ClaudeRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		chatReq, err := convert.ClaudeMessagesRequestToOpenAIChat(&req)
+		if err != nil {
+			return nil, err
+		}
+		if target == protoResponses {
+			out, err := convert.ChatCompletionsRequestToResponsesRequest(chatReq)
+			if err != nil {
+				return nil, err
+			}
+			return marshalMap(out)
+		}
+		return marshalMap(chatReq)
+	}
+
+	// Claude 目标协议统一以 Chat Completions 为中转。
+	if target == protoClaude {
+		chatReq, err := requestBodyToChat(inbound, raw)
+		if err != nil {
+			return nil, err
+		}
+		out, err := convert.OpenAIChatRequestToClaudeMessages(chatReq)
+		if err != nil {
+			return nil, err
+		}
+		return marshalMap(out)
+	}
+
 	switch {
 	case inbound == protoChat && target == protoResponses:
 		var req convert.GeneralOpenAIRequest
@@ -120,6 +167,24 @@ func convertRequestBody(inbound, target string, body map[string]interface{}) (ma
 		return marshalMap(out)
 	}
 	return body, nil
+}
+
+// requestBodyToChat 把任意入站协议请求体归一化为 Chat Completions 请求。
+func requestBodyToChat(inbound string, raw []byte) (*convert.GeneralOpenAIRequest, error) {
+	switch inbound {
+	case protoResponses:
+		var req convert.OpenAIResponsesRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return convert.ResponsesRequestToChatCompletionsRequest(&req)
+	default:
+		var req convert.GeneralOpenAIRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		return &req, nil
+	}
 }
 
 func marshalMap(v interface{}) (map[string]interface{}, error) {
@@ -200,13 +265,8 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 		return
 	}
 
-	// 流式：逐事件转写
-	var state interface{}
-	if inbound == protoChat && target == protoResponses {
-		state = convert.NewResponsesToChatStreamState(model, true)
-	} else {
-		state = convert.NewChatToResponsesStreamState("", model)
-	}
+	// 流式：上游协议 -> Chat chunk 中转 -> 入站协议。
+	st := newStreamConvertState(inbound, target, model)
 
 	reader := bufio.NewReader(res.Body)
 	var buf bytes.Buffer
@@ -231,8 +291,7 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 		if m := extractModelJSON([]byte(dataJSON)); m != "" {
 			upstreamModel = m
 		}
-		chunks := transpileSSEEvent(state, target, dataJSON)
-		for _, c := range chunks {
+		for _, c := range transpileSSEEvent(st, dataJSON) {
 			if _, werr := w.Write([]byte(c)); werr != nil {
 				errMsg = "client closed connection"
 				break
@@ -247,30 +306,166 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 	}
 	res.Body.Close()
 
-	var usage *convert.Usage
-	switch s := state.(type) {
-	case *convert.ChatToResponsesStreamState:
-		for _, ev := range convert.FinalizeChatCompletionsStreamToResponses(s) {
+	finalChunks := st.finalizeUpstream()
+	st.writeChatChunks(w, finalChunks)
+	switch st.inbound {
+	case protoResponses:
+		st.writeResponsesEvents(w, convert.FinalizeChatCompletionsStreamToResponses(st.chatToResponses))
+	case protoClaude:
+		for _, ev := range st.chatToClaude.Finalize() {
 			if b, e := json.Marshal(ev); e == nil {
-				_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+				_, _ = w.Write([]byte("event: " + ev.Type + "\ndata: " + string(b) + "\n\n"))
 			}
 		}
+	default:
 		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		usage = s.Usage
-	case *convert.ResponsesToChatStreamState:
-		for _, ch := range convert.FinalizeResponsesToChatStream(s) {
-			if b, e := json.Marshal(ch); e == nil {
-				_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
-			}
-		}
-		usage = s.Usage
 	}
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()
 	}
+	usage := st.usage()
 	prompt, completion, cached = convertUsageToProxy(usage)
 	h.upstreamModel = upstreamModel
 	a.logRequest(h, p.Name, resModel, res.StatusCode, prompt, completion, cached, prompt+completion, true, errMsg)
+}
+
+// streamConvertState 以 Chat Completions chunk 为中转，把上游协议流式事件
+// 转写为客户端入站协议。
+type streamConvertState struct {
+	inbound         string
+	target          string
+	responses       *convert.ResponsesToChatStreamState
+	claude          *convert.ClaudeToChatStreamState
+	chatToResponses *convert.ChatToResponsesStreamState
+	chatToClaude    *convert.ChatToClaudeStreamState
+}
+
+func newStreamConvertState(inbound, target, model string) *streamConvertState {
+	st := &streamConvertState{inbound: inbound, target: target}
+	switch target {
+	case protoResponses:
+		st.responses = convert.NewResponsesToChatStreamState(model, true)
+	case protoClaude:
+		st.claude = convert.NewClaudeToChatStreamState()
+	}
+	if inbound == protoResponses {
+		st.chatToResponses = convert.NewChatToResponsesStreamState("", model)
+	}
+	if inbound == protoClaude {
+		st.chatToClaude = convert.NewChatToClaudeStreamState(model)
+	}
+	return st
+}
+
+// transpileSSEEvent 将单个上游 SSE data 帧转写为客户端协议的一段 SSE 文本。
+func transpileSSEEvent(st *streamConvertState, dataJSON string) []string {
+	if strings.TrimSpace(dataJSON) == "[DONE]" {
+		return nil
+	}
+	var chunks []convert.ChatCompletionsStreamResponse
+	switch st.target {
+	case protoClaude:
+		var event convert.ClaudeResponse
+		if err := json.Unmarshal([]byte(dataJSON), &event); err != nil {
+			return nil
+		}
+		chunk, err := st.claude.ConvertChunk(&event)
+		if err != nil || chunk == nil {
+			return nil
+		}
+		chunks = []convert.ChatCompletionsStreamResponse{*chunk}
+	case protoResponses:
+		var event convert.ResponsesStreamResponse
+		if err := json.Unmarshal([]byte(dataJSON), &event); err != nil {
+			return nil
+		}
+		converted, _ := convert.ResponsesStreamEventToChatChunks(&event, st.responses)
+		chunks = converted
+	default:
+		var chunk convert.ChatCompletionsStreamResponse
+		if err := json.Unmarshal([]byte(dataJSON), &chunk); err != nil {
+			return nil
+		}
+		chunks = []convert.ChatCompletionsStreamResponse{chunk}
+	}
+	return st.renderChatChunks(chunks)
+}
+
+func (st *streamConvertState) renderChatChunks(chunks []convert.ChatCompletionsStreamResponse) []string {
+	var out []string
+	if st.inbound == protoClaude {
+		if st.chatToClaude == nil {
+			return nil
+		}
+		for i := range chunks {
+			for _, ev := range st.chatToClaude.ConvertChunk(&chunks[i]) {
+				if b, e := json.Marshal(ev); e == nil {
+					out = append(out, "event: "+ev.Type+"\ndata: "+string(b)+"\n\n")
+				}
+			}
+		}
+		return out
+	}
+	if st.inbound == protoResponses {
+		for i := range chunks {
+			events, err := convert.ChatCompletionsStreamChunkToResponsesEvents(&chunks[i], st.chatToResponses)
+			if err != nil {
+				continue
+			}
+			for _, ev := range events {
+				if b, e := json.Marshal(ev.Payload); e == nil {
+					out = append(out, "event: "+ev.Type+"\ndata: "+string(b)+"\n\n")
+				}
+			}
+		}
+		return out
+	}
+	for i := range chunks {
+		if b, e := json.Marshal(chunks[i]); e == nil {
+			out = append(out, "data: "+string(b)+"\n\n")
+		}
+	}
+	return out
+}
+
+func (st *streamConvertState) writeChatChunks(w http.ResponseWriter, chunks []convert.ChatCompletionsStreamResponse) {
+	for _, c := range st.renderChatChunks(chunks) {
+		_, _ = w.Write([]byte(c))
+	}
+}
+
+func (st *streamConvertState) writeResponsesEvents(w http.ResponseWriter, events []convert.ChatToResponsesStreamEvent) {
+	for _, ev := range events {
+		if b, e := json.Marshal(ev.Payload); e == nil {
+			_, _ = w.Write([]byte("event: " + ev.Type + "\ndata: " + string(b) + "\n\n"))
+		}
+	}
+}
+
+func (st *streamConvertState) finalizeUpstream() []convert.ChatCompletionsStreamResponse {
+	switch st.target {
+	case protoResponses:
+		return convert.FinalizeResponsesToChatStream(st.responses)
+	case protoClaude:
+		return st.claude.Finalize()
+	default:
+		return nil
+	}
+}
+
+func (st *streamConvertState) usage() *convert.Usage {
+	switch {
+	case st.chatToClaude != nil:
+		return st.chatToClaude.Usage
+	case st.responses != nil:
+		return st.responses.Usage
+	case st.claude != nil:
+		return st.claude.Usage
+	case st.chatToResponses != nil:
+		return st.chatToResponses.Usage
+	default:
+		return nil
+	}
 }
 
 // extractModelJSON 从上游响应 JSON/SSE data 中提取真实模型名，
@@ -286,7 +481,10 @@ func extractModelJSON(data []byte) string {
 		}
 	}
 	var obj struct {
-		Model    string `json:"model"`
+		Model   string `json:"model"`
+		Message *struct {
+			Model string `json:"model"`
+		} `json:"message"`
 		Response *struct {
 			Model string `json:"model"`
 		} `json:"response"`
@@ -296,6 +494,9 @@ func extractModelJSON(data []byte) string {
 	}
 	if obj.Model != "" {
 		return obj.Model
+	}
+	if obj.Message != nil && obj.Message.Model != "" {
+		return obj.Message.Model
 	}
 	if obj.Response != nil {
 		return obj.Response.Model
@@ -328,37 +529,45 @@ func convertResponseBody(inbound, target string, raw []byte) (out []byte, usage 
 		}
 		b, _ := json.Marshal(conv)
 		return b, u, conv.Model, nil
+	case inbound == protoClaude && target == protoChat:
+		var resp convert.OpenAITextResponse
+		if e := json.Unmarshal(raw, &resp); e != nil {
+			return nil, nil, "", e
+		}
+		conv := convert.ResponseChat2Claude(&resp)
+		b, _ := json.Marshal(conv)
+		return b, convert.UsageFromChatUsage(&resp.Usage), conv.Model, nil
+	case inbound == protoClaude && target == protoResponses:
+		var resp convert.OpenAIResponsesResponse
+		if e := json.Unmarshal(raw, &resp); e != nil {
+			return nil, nil, "", e
+		}
+		chatResp, usage, e := convert.ResponsesResponseToChatCompletionsResponse(&resp, resp.ID)
+		if e != nil {
+			return nil, nil, "", e
+		}
+		conv := convert.ResponseChat2Claude(chatResp)
+		b, _ := json.Marshal(conv)
+		return b, usage, conv.Model, nil
+	case target == protoClaude:
+		var resp convert.ClaudeResponse
+		if e := json.Unmarshal(raw, &resp); e != nil {
+			return nil, nil, "", e
+		}
+		chatResp := convert.ResponseClaude2OpenAI(&resp)
+		u := convert.UsageFromClaudeUsage(resp.Usage)
+		if inbound == protoChat {
+			b, _ := json.Marshal(chatResp)
+			return b, u, chatResp.Model, nil
+		}
+		conv, cu, e := convert.ChatCompletionsResponseToResponsesResponse(chatResp, chatResp.Id)
+		if e != nil {
+			return nil, nil, "", e
+		}
+		b, _ := json.Marshal(conv)
+		return b, cu, conv.Model, nil
 	}
 	return raw, nil, "", nil
-}
-
-// transpileSSEEvent 将单个上游 SSE data 帧转写为目标协议的一段 SSE 文本（含分隔）。
-func transpileSSEEvent(state interface{}, target, dataJSON string) []string {
-	var out []string
-	if target == protoResponses {
-		var event convert.ResponsesStreamResponse
-		if err := json.Unmarshal([]byte(dataJSON), &event); err != nil {
-			return nil
-		}
-		chunks, _ := convert.ResponsesStreamEventToChatChunks(&event, state.(*convert.ResponsesToChatStreamState))
-		for _, ch := range chunks {
-			if b, e := json.Marshal(ch); e == nil {
-				out = append(out, "data: "+string(b)+"\n\n")
-			}
-		}
-	} else {
-		var event convert.ChatCompletionsStreamResponse
-		if err := json.Unmarshal([]byte(dataJSON), &event); err != nil {
-			return nil
-		}
-		events, _ := convert.ChatCompletionsStreamChunkToResponsesEvents(&event, state.(*convert.ChatToResponsesStreamState))
-		for _, ev := range events {
-			if b, e := json.Marshal(ev.Payload); e == nil {
-				out = append(out, "event: "+ev.Type+"\ndata: "+string(b)+"\n\n")
-			}
-		}
-	}
-	return out
 }
 
 // extractSSEData 从一个 SSE 事件块中提取 data: 负载 JSON（忽略 event:/注释行）。

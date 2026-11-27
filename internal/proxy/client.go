@@ -23,6 +23,7 @@ type Provider struct {
 	Models            []domain.Model
 	ChatEndpoint      string
 	ResponsesEndpoint string
+	MessagesEndpoint  string
 	DefaultModel      string
 	Protocol          string
 	Timeout           time.Duration

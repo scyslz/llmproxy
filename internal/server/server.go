@@ -191,6 +191,11 @@ func Run(cfg *config.Manager, sysStore *logstore.SystemStore, reqStore *logstore
 
 	// --- Proxy core ---
 	mux.HandleFunc("/v1/models", proxyApp.HandleModels)
+	mux.HandleFunc("/v1/models/", proxyApp.HandleModelByID)
+	mux.HandleFunc("/v1/messages/count_tokens", proxyApp.HandleCountTokens)
+	mux.HandleFunc("/messages/count_tokens", proxyApp.HandleCountTokens)
+	mux.HandleFunc("/v1/messages", proxyApp.HandleProxy)
+	mux.HandleFunc("/messages", proxyApp.HandleProxy)
 	mux.HandleFunc("/v1/", proxyApp.HandleProxy)
 	mux.HandleFunc("/chat/completions", proxyApp.HandleProxy)
 	mux.HandleFunc("/responses", proxyApp.HandleProxy)

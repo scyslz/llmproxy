@@ -638,6 +638,9 @@ func applyPatch(p *domain.Provider, body map[string]interface{}) {
 	if v, ok := body["responsesEndpoint"].(string); ok {
 		p.ResponsesEndpoint = v
 	}
+	if v, ok := body["messagesEndpoint"].(string); ok {
+		p.MessagesEndpoint = v
+	}
 	if v, ok := body["defaultModel"].(string); ok {
 		p.DefaultModel = v
 	}
@@ -648,7 +651,7 @@ func applyPatch(p *domain.Provider, body map[string]interface{}) {
 	}
 	if v, ok := body["protocol"].(string); ok {
 		switch v {
-		case "", "chat", "responses":
+		case "", "chat", "responses", "claude":
 			p.Protocol = v
 			// 协议变更后清空按模型的探测结果，等待重新探测
 			for i := range p.Models {

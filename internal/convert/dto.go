@@ -89,6 +89,8 @@ type GeneralOpenAIRequest struct {
 	ReasoningEffort     string            `json:"reasoning_effort,omitempty"`
 	Temperature         *float64          `json:"temperature,omitempty"`
 	TopP                *float64          `json:"top_p,omitempty"`
+	TopK                *int              `json:"top_k,omitempty"`
+	Stop                any               `json:"stop,omitempty"`
 	TopLogProbs         *int              `json:"top_logprobs,omitempty"`
 	FrequencyPenalty    *float64          `json:"frequency_penalty,omitempty"`
 	PresencePenalty     *float64          `json:"presence_penalty,omitempty"`
@@ -121,12 +123,12 @@ type Message struct {
 }
 
 type MediaContent struct {
-	Type       string          `json:"type"`
-	Text       string          `json:"text,omitempty"`
-	ImageUrl   any             `json:"image_url,omitempty"`
-	InputAudio any             `json:"input_audio,omitempty"`
-	File       any             `json:"file,omitempty"`
-	VideoUrl   any             `json:"video_url,omitempty"`
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	ImageUrl   any    `json:"image_url,omitempty"`
+	InputAudio any    `json:"input_audio,omitempty"`
+	File       any    `json:"file,omitempty"`
+	VideoUrl   any    `json:"video_url,omitempty"`
 	// OpenRouter Params
 	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
@@ -382,9 +384,9 @@ type OpenAIResponsesRequest struct {
 	PromptCacheRetention json.RawMessage `json:"prompt_cache_retention,omitempty"`
 	SafetyIdentifier     json.RawMessage `json:"safety_identifier,omitempty"`
 
-	Stream        *bool          `json:"stream,omitempty"`
-	StreamOptions *StreamOptions `json:"stream_options,omitempty"`
-	Temperature   *float64       `json:"temperature,omitempty"`
+	Stream        *bool           `json:"stream,omitempty"`
+	StreamOptions *StreamOptions  `json:"stream_options,omitempty"`
+	Temperature   *float64        `json:"temperature,omitempty"`
 	Text          json.RawMessage `json:"text,omitempty"`
 	ToolChoice    json.RawMessage `json:"tool_choice,omitempty"`
 	Tools         json.RawMessage `json:"tools,omitempty"`
@@ -490,9 +492,9 @@ func (r *OpenAIResponsesRequest) ParseInput() []MediaInput {
 }
 
 type OpenAITextResponseChoice struct {
-	Index        int    `json:"index"`
+	Index        int     `json:"index"`
 	Message      Message `json:"message"`
-	FinishReason string `json:"finish_reason"`
+	FinishReason string  `json:"finish_reason"`
 }
 
 type OpenAITextResponse struct {

@@ -208,6 +208,7 @@ type rawProvider struct {
 	OpenAIEndpoint    string         `json:"openaiEndpoint"` // legacy alias, migrated to ChatEndpoint
 	ChatEndpoint      string         `json:"chatEndpoint"`
 	ResponsesEndpoint string         `json:"responsesEndpoint"`
+	MessagesEndpoint  string         `json:"messagesEndpoint"`
 	DefaultModel      string         `json:"defaultModel"`
 	// Legacy/alternate field names kept for compatibility.
 	BaseUrl2 string `json:"base_url"`
@@ -311,6 +312,7 @@ func (rp rawProvider) toProvider() domain.Provider {
 		APIKey:            orString(rp.APIKey, rp.APIKey2),
 		ChatEndpoint:      orString(rp.ChatEndpoint, orString(rp.OpenAIEndpoint, rp.OpenA2)),
 		ResponsesEndpoint: rp.ResponsesEndpoint,
+		MessagesEndpoint:  rp.MessagesEndpoint,
 		DefaultModel:      orString(rp.DefaultModel, rp.Default2),
 		Models:            domain.SanitizeModels(rp.Models),
 	}

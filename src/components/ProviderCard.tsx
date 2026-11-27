@@ -74,6 +74,7 @@ export default function ProviderCard({
       concurrency: 0,
       chatEndpoint: "",
       responsesEndpoint: "",
+        messagesEndpoint: "",
       defaultModel: "",
       protocol: "",
       modelContextLengths: {} as Record<string, number>,
@@ -123,6 +124,7 @@ export default function ProviderCard({
         concurrency: 0,
         chatEndpoint: "",
         responsesEndpoint: "",
+        messagesEndpoint: "",
         defaultModel: "",
         protocol: "",
         modelContextLengths: {},
@@ -141,6 +143,7 @@ export default function ProviderCard({
       concurrency: p.concurrency || 0,
         chatEndpoint: p.chatEndpoint || "",
         responsesEndpoint: p.responsesEndpoint || "",
+        messagesEndpoint: p.messagesEndpoint || "",
       defaultModel: p.defaultModel || "",
       protocol: p.protocol || "",
       modelContextLengths: Object.fromEntries(
@@ -168,6 +171,7 @@ export default function ProviderCard({
         concurrency: 0,
         chatEndpoint: "",
         responsesEndpoint: "",
+        messagesEndpoint: "",
         defaultModel: "",
         protocol: "",
         modelContextLengths: {},
@@ -307,6 +311,7 @@ export default function ProviderCard({
           apiKey: formData.apiKey,
           chatEndpoint: formData.chatEndpoint,
           responsesEndpoint: formData.responsesEndpoint,
+          messagesEndpoint: formData.messagesEndpoint,
           protocol: formData.protocol
         })
       });
@@ -508,6 +513,7 @@ export default function ProviderCard({
       concurrency: formData.concurrency || 0,
       chatEndpoint: (formData.chatEndpoint || "").trim() || undefined,
       responsesEndpoint: (formData.responsesEndpoint || "").trim() || undefined,
+      messagesEndpoint: (formData.messagesEndpoint || "").trim() || undefined,
       defaultModel,
       protocol: formData.protocol || undefined
     };
@@ -600,6 +606,7 @@ export default function ProviderCard({
                 <option value="">Auto (probe on 404)</option>
                 <option value="chat">Chat Completions (/v1/chat/completions)</option>
                 <option value="responses">Responses (/v1/responses)</option>
+                <option value="claude">Claude Messages (/v1/messages)</option>
               </select>
               <p className="text-[10px] text-neutral-500">Declare the provider's conversation protocol. Leave empty to auto-detect per model via a one-time 404 probe.</p>
             </div>
@@ -616,7 +623,7 @@ export default function ProviderCard({
               />
             </div>
 
-            {formData.protocol !== "responses" && (
+            {formData.protocol !== "responses" && formData.protocol !== "claude" && (
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-neutral-700">Chat Path (optional)</label>
                 <input
@@ -629,7 +636,7 @@ export default function ProviderCard({
                 <p className="text-[10px] text-neutral-500">Optional. Overrides the default /chat/completions path.</p>
               </div>
             )}
-            {formData.protocol !== "chat" && (
+            {formData.protocol !== "chat" && formData.protocol !== "claude" && (
               <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-neutral-700">Responses Path (optional)</label>
                 <input
@@ -640,6 +647,19 @@ export default function ProviderCard({
                   className="w-full bg-white border border-neutral-300 rounded-xl px-3.5 py-2 text-sm text-neutral-800 outline-none focus:border-neutral-500 focus:ring-1 focus:ring-neutral-500 font-mono shadow-2xs"
                 />
                 <p className="text-[10px] text-neutral-500">Optional. Overrides the default /responses path.</p>
+              </div>
+            )}
+            {formData.protocol !== "chat" && formData.protocol !== "responses" && (
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-neutral-700">Messages Path (optional)</label>
+                <input
+                  type="text"
+                  placeholder="/messages"
+                  value={formData.messagesEndpoint}
+                  onChange={(e) => setFormData({ ...formData, messagesEndpoint: e.target.value })}
+                  className="w-full bg-white border border-neutral-300 rounded-xl px-3.5 py-2 text-sm text-neutral-800 outline-none focus:border-neutral-500 focus:ring-1 focus:ring-neutral-500 font-mono shadow-2xs"
+                />
+                <p className="text-[10px] text-neutral-500">Optional. Overrides the default /v1/messages path (Claude Messages protocol).</p>
               </div>
             )}
 

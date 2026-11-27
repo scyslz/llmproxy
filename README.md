@@ -6,7 +6,7 @@ Lightweight LLM API proxy with OpenAI-compatible endpoints and a web dashboard. 
 
 - **OpenAI-Compatible Proxy** — Transparent forwarding of `/v1/*` to upstream LLMs (chat/completions, embeddings, etc.)
 - **Streaming** — Full SSE support with hop-by-hop forwarding and incremental `usage`/`model` parsing
-- **Automatic Protocol Conversion** — Bidirectional `Chat Completions` (`/v1/chat/completions`) ↔ `Responses` (`/v1/responses`) conversion, including streaming, with per-model auto-probe
+- **Automatic Protocol Conversion** — Bidirectional `Chat Completions` (`/v1/chat/completions`) ↔ `Responses` (`/v1/responses`) conversion, plus full `Claude Messages` (`/v1/messages`) support in both directions (Claude Code ↔ OpenAI-compatible upstreams), including streaming and tool calls
 - **Multi-Provider Management** — Configure multiple upstreams with automatic fallback along a candidate chain
 - **Virtual Keys** — fixed `sk-proxy-` key prefix (auto-prepended to custom values), with per-provider authorization and fine-grained access control
 - **Model Fallback** — If the requested model is not in the provider's `models` list, automatically substitutes `defaultModel`
@@ -77,11 +77,12 @@ Docker Compose uses image `scyslz/llmproxy` without local build. Inside the cont
         {"id": "gpt-4o-mini", "protocol": "chat"}   // protocol auto-filled by the probe when omitted
       ],
       "defaultModel": "gpt-4o",   // fallback when requested model not in models, defaults to models[0].id
-      "protocol": "chat",         // provider default: "chat" (default) | "responses" — per-model protocol overrides it
+      "protocol": "chat",         // provider default: "chat" (default) | "responses" | "claude" — per-model protocol overrides it
       "concurrency": 0,           // 0 = unlimited
       "timeout": 120000,          // upstream timeout in ms, 0 = no timeout
       "chatEndpoint": "/chat/completions",       // optional override
-      "responsesEndpoint": "/responses"          // optional override
+      "responsesEndpoint": "/responses",         // optional override
+      "messagesEndpoint": "/messages"             // optional override for Claude Messages
     }
   ],
   "keys": [
@@ -127,11 +128,12 @@ Legacy configs keep working: a model list written as bare ids is upgraded in mem
 | `enabled` | boolean | Whether enabled |
 | `models` | Model[] | Supported models in fallback order (see Model Fields); request falls back to `defaultModel` on mismatch |
 | `defaultModel` | string | Fallback model, defaults to `models[0].id` |
-| `protocol` | string | Provider-wide default protocol: `chat` (default) or `responses`; a model's own `protocol` overrides it |
+| `protocol` | string | Provider-wide default protocol: `chat` (default), `responses`, or `claude` (Anthropic Messages); a model's own `protocol` overrides it |
 | `concurrency` | number | Concurrency limit, `0` = unlimited |
 | `timeout` | number | Upstream timeout in ms, `0` = no timeout |
 | `chatEndpoint` | string | Optional override for chat path (e.g. `/chat/completions`) |
 | `responsesEndpoint` | string | Optional override for responses path (e.g. `/responses`) |
+| `messagesEndpoint` | string | Optional override for Claude Messages path (e.g. `/messages`) |
 
 ### Model Fields
 
@@ -140,7 +142,7 @@ Legacy configs keep working: a model list written as bare ids is upgraded in mem
 | `id` | string | Upstream model id (required); duplicates are dropped, first occurrence wins |
 | `contextLength` | number | Context window in tokens; exposed by `/v1/models` as `limit.context` / `context_length` |
 | `maxOutputTokens` | number | Max output tokens; exposed as `limit.output` / `max_output_tokens` |
-| `protocol` | string | Per-model upstream protocol (`chat` / `responses`); empty = auto-probe |
+| `protocol` | string | Per-model upstream protocol (`chat` / `responses` / `claude`); empty = auto-probe |
 
 When a provider is created or saved, discovered per-model `protocol` values are reset so the next request probes again.
 
@@ -165,9 +167,9 @@ The prefix is **fixed to `sk-proxy-`** and cannot be changed through the config 
 - Changing or removing this prefix is intentionally unsupported; existing keys are never rewritten.
 - A legacy `keyPrefix` field in an old `config.json` is ignored (and dropped on the next save).
 
-## Protocol Auto-Conversion (Chat ↔ Responses)
+## Protocol Auto-Conversion (Chat / Responses / Claude)
 
-LLM Proxy natively speaks both OpenAI protocols and converts automatically when inbound and upstream protocols differ (including SSE streaming):
+LLM Proxy speaks OpenAI Chat Completions and Responses on the client side and converts automatically when the upstream protocol differs (including SSE streaming and tool calls). Claude Messages is supported as an **upstream output protocol**: point a provider at an Anthropic-compatible endpoint with `"protocol": "claude"`.
 
 - **Inbound** is determined by request path: `/v1/responses` → `responses`, `/v1/chat/completions` → `chat`
 - **Upstream** is determined per `(provider, model)` as `models[].protocol ?? provider.protocol ?? "chat"` (defaults to `chat`)
@@ -178,6 +180,27 @@ LLM Proxy natively speaks both OpenAI protocols and converts automatically when 
 | `responses` | `responses` | Passthrough |
 | `responses` | `chat` | `input`/`instructions`/`tools` → `messages`/`tools`; `max_output_tokens`→`max_tokens`; response `choices`/`tool_calls` → `output`/`function_call` |
 | `chat` | `responses` | `messages`/`tools` → `input`/`tools`; `max_tokens`→`max_output_tokens`; response `output` → `choices` |
+| `chat` | `claude` | `messages`/`tools` → Claude `messages`/`tools`, `system`; `max_tokens` defaulted; response content blocks → `choices`/`tool_calls` |
+| `responses` | `claude` | `input`/`instructions`/`tools` → chat → Claude Messages; Claude content blocks → chat → `output` |
+| `claude` | `claude` | Passthrough |
+| `claude` | `chat` | Claude `messages`/`tools`/`system` → chat `messages`/`tools`; chat chunks → Anthropic SSE |
+| `claude` | `responses` | Claude request → chat → Responses; Responses events → chat → Anthropic SSE |
+
+Requests to a `claude` upstream use `POST <baseUrl>/v1/messages` (or `messagesEndpoint`) with `x-api-key`, `Authorization: Bearer`, and `anthropic-version: 2023-06-01`. Inbound Claude clients authenticate with either `x-api-key` or `Authorization: Bearer`.
+
+### Claude Code
+
+Claude Code can talk to LLM Proxy directly; leave the provider protocol as `chat`/`responses` to use OpenAI-compatible upstreams, or pin `claude` to forward to an Anthropic-compatible upstream:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:3000
+export ANTHROPIC_API_KEY=sk-proxy-xxx
+claude
+```
+
+`POST /v1/messages/count_tokens` is answered locally with a character-based estimate so Claude Code's context accounting keeps working even when the upstream has no Anthropic tokenizer.
+
+`GET /v1/models` and `GET /v1/models/{id}` are shape-compatible with both OpenAI and Anthropic: requests carrying `anthropic-version`, `x-api-key`, or `?beta=true` receive Anthropic model objects (`type` / `display_name` / `created_at`, `has_more` + `first_id`/`last_id` pagination), while plain OpenAI clients keep the original `object: "list"` response.
 
 **Per-model auto-probe**: When a model's `protocol` is unknown (`probe=true`), the proxy first tries the inbound protocol. If upstream returns **any non-`200`** status, it flips to the other protocol **once** per request, converts the body, and retries (`buildTargetURL` + `convertRequestBody`). On `2xx` success it persists `models[].protocol=flipped` to `config.json` and logs `protocol probe succeeded by flipping to '...'`. Subsequent requests for that model go directly to the discovered protocol.
 
