@@ -125,7 +125,7 @@ Legacy configs keep working: a model list written as bare ids is upgraded in mem
 | `name` | string | Display name |
 | `baseUrl` | string | Upstream base URL, auto-appends `/v1` if needed |
 | `apiKey` | string | Upstream API key |
-| `enabled` | boolean | Whether enabled |
+| `enabled` | boolean | Join the global default routing pool. Virtual keys bound to this provider (`providerIds` or a group entry) use it even when `false` |
 | `models` | Model[] | Supported models in fallback order (see Model Fields); request falls back to `defaultModel` on mismatch |
 | `defaultModel` | string | Fallback model, defaults to `models[0].id` |
 | `protocol` | string | Provider-wide default protocol: `chat` (default), `responses`, or `claude` (Anthropic Messages); a model's own `protocol` overrides it |

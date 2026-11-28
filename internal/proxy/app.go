@@ -488,9 +488,12 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		h.proxyLog(a, logging.LevelWarn, "Virtual key mode enabled but no keys configured. Proceeding with default routing.")
 	}
 
-	cands, bound, fromGroup := a.selectCandidates(h.cfg, h.apiKey, &h.keyName)
-	if !bound && len(cands) == 0 {
+	cands, _, fromGroup := a.selectCandidates(h.cfg, h.apiKey, &h.keyName)
+	if len(cands) == 0 {
 		msg := "No active provider enabled or allowed for request to " + h.origPath
+		if h.apiKey != "" {
+			msg = "No enabled provider available for the bound virtual key on " + h.origPath
+		}
 		h.proxyLog(a, logging.LevelError, msg)
 		a.logRequest(h, "", h.reqModel, 503, 0, 0, 0, 0, false, msg)
 		writeInboundError(w, 503, inboundProtocol(h.origPath), "Service Unavailable: No provider enabled/authorized")

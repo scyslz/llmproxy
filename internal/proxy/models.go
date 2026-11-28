@@ -59,7 +59,7 @@ func (a *App) HandleModels(w http.ResponseWriter, r *http.Request) {
 	// auto 是代理的模型别名：请求方未指定具体模型时，由每个 provider 的
 	// defaultModel（缺省为 models[0]）兜底。这里把它暴露给客户端，并按
 	// 首选候选的兜底模型补齐上下文/输出限制。
-	if !seen["auto"] {
+	if len(cands) > 0 && !seen["auto"] {
 		autoCtx, autoOut := autoModelLimits(cands)
 		data = append(data, modelItem("auto", autoCtx, autoOut, now))
 	}

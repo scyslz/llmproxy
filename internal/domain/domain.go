@@ -81,10 +81,13 @@ func SanitizeModels(in []Model) []Model {
 
 // Provider describes a single upstream LLM provider.
 type Provider struct {
-	ID                string  `json:"id"`
-	Name              string  `json:"name"`
-	BaseURL           string  `json:"baseUrl"`
-	APIKey            string  `json:"apiKey,omitempty"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	BaseURL string `json:"baseUrl"`
+	APIKey  string `json:"apiKey,omitempty"`
+	// Enabled controls whether the provider joins the global default routing
+	// pool. A virtual key bound to this provider (providerIds or a group entry)
+	// uses it even when Enabled is false.
 	Enabled           bool    `json:"enabled"`
 	Models            []Model `json:"models,omitempty"`
 	Concurrency       int     `json:"concurrency,omitempty"` // 0 or unset = unlimited
