@@ -245,6 +245,8 @@ Client → Level 1 → Level 2 → Upstream API
 - Level 2 timeout → `504` → Level 1 forwarded → client `504`
 - Client disconnect → Level 1 abort → Level 2 abort → upstream closed
 - Upstream disconnect → Level 2 destroy → Level 1 reader error → Level 1 destroy → client sees disconnect
+- Auth: when the Level 1 provider has no `apiKey`, the client's virtual key is forwarded to Level 2; set `apiKey` to use a fixed Level 2 key instead
+- `/v1/models` is answered locally by each level from its own configured models; use the provider "Fetch Models" action (with the Level 2 key filled in) to copy a downstream list
 
 ## Project Structure
 

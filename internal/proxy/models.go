@@ -21,7 +21,7 @@ import (
 // HandleModels 处理 /v1/models（绑定语义与 /v1/* 共享）。
 func (a *App) HandleModels(w http.ResponseWriter, r *http.Request) {
 	cfg := a.Cfg.Get()
-	apiKey := extractClientKey(r)
+	apiKey := resolveClientKey(cfg, r)
 	reqID := ShortID()
 	anthropic := wantsAnthropicModels(r)
 
@@ -83,7 +83,7 @@ func (a *App) HandleModelByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := a.Cfg.Get()
-	apiKey := extractClientKey(r)
+	apiKey := resolveClientKey(cfg, r)
 	anthropic := wantsAnthropicModels(r)
 	if ok, clientIP, _ := authorizeRequest(cfg, r, apiKey); !ok {
 		a.Logger.Log(logging.LevelWarn, "Unauthorized /v1/models request from "+clientIP+". Invalid or missing key.", "proxy", ShortID())
@@ -125,12 +125,34 @@ func (a *App) HandleModelByID(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, modelItem(found.ID, found.ContextLength, found.MaxOutputTokens, now))
 }
 
-// extractClientKey 同时接受 OpenAI 的 Authorization 和 Anthropic 的 x-api-key。
-func extractClientKey(r *http.Request) string {
+// clientKeys 返回请求携带的所有候选凭据，Authorization 优先。
+func clientKeys(r *http.Request) []string {
+	var keys []string
 	if k := auth.ExtractBearer(r.Header.Get("Authorization")); k != "" {
-		return k
+		keys = append(keys, k)
 	}
-	return strings.TrimSpace(r.Header.Get("x-api-key"))
+	if k := strings.TrimSpace(r.Header.Get("x-api-key")); k != "" {
+		if len(keys) == 0 || keys[0] != k {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+// resolveClientKey 从 Authorization / x-api-key 中选出第一个真正配置过的
+// 虚拟密钥。某些客户端会同时带一个非密钥的 Authorization（例如 OAuth
+// token）和 x-api-key；如果只看 Authorization 会误判为 401。
+func resolveClientKey(cfg *domain.Config, r *http.Request) string {
+	keys := clientKeys(r)
+	for _, k := range keys {
+		if keyMatched(cfg, k) {
+			return k
+		}
+	}
+	if len(keys) > 0 {
+		return keys[0]
+	}
+	return ""
 }
 
 // wantsAnthropicModels 判断 /v1/models 调用方是否期望 Anthropic 响应结构。

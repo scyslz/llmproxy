@@ -4,9 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
 
-	"llmproxy/internal/auth"
 	"llmproxy/internal/logging"
 )
 
@@ -19,10 +17,7 @@ func (a *App) HandleCountTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := a.Cfg.Get()
-	apiKey := auth.ExtractBearer(r.Header.Get("Authorization"))
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(r.Header.Get("x-api-key"))
-	}
+	apiKey := resolveClientKey(cfg, r)
 	ok, clientIP, _ := authorizeRequest(cfg, r, apiKey)
 	if !ok {
 		a.Logger.Log(logging.LevelError, "Virtual key validation failed for token count from "+clientIP, "proxy", ShortID())

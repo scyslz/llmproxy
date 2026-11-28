@@ -427,16 +427,14 @@ func (a *App) ProbeChat(ctx context.Context, p *Provider, model string, fromGrou
 
 // HandleProxy 处理 /v1/* 的通用转发（候选链降级 + 熔断 + 流式回传）。
 func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
-	apiKey := auth.ExtractBearer(r.Header.Get("Authorization"))
-	if apiKey == "" {
-		apiKey = strings.TrimSpace(r.Header.Get("x-api-key"))
-	}
+	cfg := a.Cfg.Get()
+	apiKey := resolveClientKey(cfg, r)
 	h := &handlerCtx{
 		start:         time.Now(),
 		origPath:      r.URL.Path,
 		method:        r.Method,
 		requestID:     ShortID(),
-		cfg:           a.Cfg.Get(),
+		cfg:           cfg,
 		apiKey:        apiKey,
 		userAgent:     r.Header.Get("User-Agent"),
 		anthropicBeta: r.Header.Get("anthropic-beta"),
@@ -769,12 +767,18 @@ func (a *App) forwardOnce(h *handlerCtx, p *Provider, candBody map[string]interf
 	}
 	hdr := http.Header{}
 	hdr.Set("Content-Type", "application/json")
-	if p.APIKey != "" {
+	// 级联场景：provider 未配置 apiKey 时透传客户端的虚拟密钥，
+	// 让下一级 llmproxy 能鉴权。与 passthrough 分支保持一致。
+	upstreamKey := p.APIKey
+	if upstreamKey == "" {
+		upstreamKey = h.apiKey
+	}
+	if upstreamKey != "" {
 		if target == protoClaude {
-			hdr.Set("x-api-key", p.APIKey)
-			hdr.Set("Authorization", "Bearer "+p.APIKey)
+			hdr.Set("x-api-key", upstreamKey)
+			hdr.Set("Authorization", "Bearer "+upstreamKey)
 		} else {
-			hdr.Set("Authorization", "Bearer "+p.APIKey)
+			hdr.Set("Authorization", "Bearer "+upstreamKey)
 		}
 	}
 	if target == protoClaude {
