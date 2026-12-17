@@ -103,6 +103,8 @@ export interface RequestLog {
   totalTokens: number;
   status: number;
   durationMs: number;
+  firstTokenMs?: number;
+  tokensPerSec?: number;
   stream: boolean;
   error?: string;
   requestId?: string;
@@ -115,6 +117,9 @@ export interface RequestLogStats {
   completionTokens: number;
   cachedTokens: number;
   totalTokens: number;
+  avgFirstTokenMs?: number;
+  avgTokensPerSec?: number;
+  timedCount?: number;
 }
 
 export interface Settings {

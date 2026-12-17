@@ -281,6 +281,50 @@ func TestRequestStoreCRUDAndStats(t *testing.T) {
 	}
 }
 
+func TestRequestStoreLatencyStats(t *testing.T) {
+	dir := tempDir(t)
+	s, err := OpenRequest(dir, 100)
+	if err != nil {
+		t.Fatalf("OpenRequest: %v", err)
+	}
+	defer s.Close()
+
+	base := time.Now().UnixMilli()
+	mk := func(i int, ft int, tps float64, stream bool) *RequestLog {
+		return &RequestLog{
+			ID: "lat-" + itoa2(i), Timestamp: time.UnixMilli(base + int64(i)).UTC().Format("2006-01-02T15:04:05.000Z"),
+			Model: "m", Status: 200, DurationMS: 2000, FirstTokenMS: ft, TokensPerSec: tps, Stream: stream,
+			CompletionToks: 100, TotalTokens: 100,
+		}
+	}
+	_ = s.Insert(mk(1, 200, 50, true))
+	_ = s.Insert(mk(2, 400, 70, true))
+	_ = s.Insert(mk(3, 0, 0, false)) // non-stream: must be excluded
+
+	logs, err := s.Query(QueryFilter{}, 10, 0)
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	if len(logs) != 3 {
+		t.Fatalf("len = %d, want 3", len(logs))
+	}
+	// newest first: id-3 is the non-stream row.
+	if logs[0].FirstTokenMS != 0 || logs[0].TokensPerSec != 0 {
+		t.Fatalf("non-stream row should have zero latency metrics: %+v", logs[0])
+	}
+	if logs[2].FirstTokenMS != 200 || logs[2].TokensPerSec != 50 {
+		t.Fatalf("latency metrics not persisted: %+v", logs[2])
+	}
+
+	avgTTFT, avgTPS, samples, err := s.LatencyStats(QueryFilter{})
+	if err != nil {
+		t.Fatalf("LatencyStats: %v", err)
+	}
+	if samples != 2 || avgTTFT != 300 || avgTPS != 60 {
+		t.Fatalf("LatencyStats = %d/%v/%d, want 300/60/2", avgTTFT, avgTPS, samples)
+	}
+}
+
 func TestRequestStoreTrimAndClear(t *testing.T) {
 	dir := tempDir(t)
 	s, err := OpenRequest(dir, 5)

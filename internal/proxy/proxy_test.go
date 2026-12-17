@@ -268,7 +268,17 @@ func TestHandleModelsAutoUsesDefaultModelLimits(t *testing.T) {
 func TestUsageParserStreaming(t *testing.T) {
 	p := &UsageParser{}
 	p.Push("data: {\"id\":\"1\",\"model\":\"mock-1234\"}\n\n")
+	if p.HasContent {
+		t.Fatal("HasContent should be false before any text delta")
+	}
+	p.Push("data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n")
+	if p.HasContent {
+		t.Fatal("empty content delta must not count as first token")
+	}
 	p.Push("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+	if !p.HasContent {
+		t.Fatal("HasContent should be true after first text delta")
+	}
 	p.Push(`data: {"id":"1","model":"mock-1234","usage":{"prompt_tokens":12,"completion_tokens":34,"prompt_tokens_details":{"cached_tokens":7},"total_tokens":46}}` + "\n\n")
 	p.Push("data: [DONE]\n\n")
 
@@ -292,6 +302,38 @@ func TestUsageParserChunkBoundary(t *testing.T) {
 
 	if p.Usage == nil || p.Usage.PromptTokens != 5 || p.Usage.CompletionTokens != 6 || p.Usage.CachedTokens != 1 {
 		t.Fatalf("chunked usage wrong: %+v", p.Usage)
+	}
+}
+
+func TestUsageParserHasContentShapes(t *testing.T) {
+	positive := []string{
+		`{"choices":[{"delta":{"content":"hi"}}]}`,
+		`{"choices":[{"delta":{"reasoning_content":"think"}}]}`,
+		`{"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]}}]}`,
+		`{"type":"response.output_text.delta","delta":"hi"}`,
+		`{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`,
+		`{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}`,
+	}
+	for _, line := range positive {
+		p := &UsageParser{}
+		p.Push("data: " + line + "\n\n")
+		if !p.HasContent {
+			t.Errorf("HasContent = false for %s, want true", line)
+		}
+	}
+	negative := []string{
+		`{"id":"1","model":"m"}`,
+		`{"choices":[{"delta":{"role":"assistant"}}]}`,
+		`{"choices":[{"delta":{"content":""}}]}`,
+		`{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}`,
+		`{"type":"message_start","message":{"id":"msg_1"}}`,
+	}
+	for _, line := range negative {
+		p := &UsageParser{}
+		p.Push("data: " + line + "\n\n")
+		if p.HasContent {
+			t.Errorf("HasContent = true for %s, want false", line)
+		}
 	}
 }
 

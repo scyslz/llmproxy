@@ -589,12 +589,20 @@ func (m *Manager) HandleRequestLogsStats(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
+	avgTTFT, avgTPS, timedCount, err := m.ReqStore.LatencyStats(f)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, 200, map[string]interface{}{
 		"count":            count,
 		"promptTokens":     prompt,
 		"completionTokens": completion,
 		"cachedTokens":     cached,
 		"totalTokens":      total,
+		"avgFirstTokenMs":  avgTTFT,
+		"avgTokensPerSec":  avgTPS,
+		"timedCount":       timedCount,
 	})
 }
 

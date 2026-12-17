@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"database/sql"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,10 +42,16 @@ type RequestLog struct {
 	TotalTokens    int    `json:"totalTokens"`
 	Status         int    `json:"status"`
 	DurationMS     int    `json:"durationMs"`
-	Stream         bool   `json:"stream"`
-	Error          string `json:"error,omitempty"`
-	RequestID      string `json:"requestId,omitempty"`
-	HasDetail      bool   `json:"hasDetail"`
+	// FirstTokenMS is the time from request start to the first streamed
+	// content token (TTFT). Zero means unknown (non-stream or failed request).
+	FirstTokenMS int `json:"firstTokenMs"`
+	// TokensPerSec is the output throughput measured over the generation
+	// window (duration minus TTFT). Zero means unknown.
+	TokensPerSec float64 `json:"tokensPerSec"`
+	Stream       bool    `json:"stream"`
+	Error        string  `json:"error,omitempty"`
+	RequestID    string  `json:"requestId,omitempty"`
+	HasDetail    bool    `json:"hasDetail"`
 }
 
 // QueryFilter carries the optional filters for request log queries.
@@ -351,6 +358,8 @@ func OpenRequest(path string, max int) (*RequestStore, error) {
 			total_tokens INTEGER NOT NULL DEFAULT 0,
 			status INTEGER NOT NULL DEFAULT 0,
 			duration_ms INTEGER NOT NULL DEFAULT 0,
+			first_token_ms INTEGER NOT NULL DEFAULT 0,
+			tokens_per_sec REAL NOT NULL DEFAULT 0,
 			stream INTEGER NOT NULL DEFAULT 0,
 			error TEXT,
 			request_id TEXT,
@@ -372,6 +381,14 @@ func OpenRequest(path string, max int) (*RequestStore, error) {
 		return nil, err
 	}
 	if err := ensureColumn(db, "request_logs", "upstream_model", "upstream_model TEXT"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(db, "request_logs", "first_token_ms", "first_token_ms INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(db, "request_logs", "tokens_per_sec", "tokens_per_sec REAL NOT NULL DEFAULT 0"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -407,12 +424,12 @@ func (s *RequestStore) Insert(l *RequestLog) error {
 		INSERT INTO request_logs
 		  (id, time, key_name, key_id, model, upstream_model, provider, path, method,
 		   prompt_tokens, completion_tokens, cached_tokens, total_tokens,
-		   status, duration_ms, stream, error, request_id, has_detail)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		   status, duration_ms, first_token_ms, tokens_per_sec, stream, error, request_id, has_detail)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		l.ID, ts, nullStr(l.KeyName), nullStr(l.KeyID), nullStr(l.Model), nullStr(l.UpstreamModel),
 		nullStr(l.Provider), nullStr(l.Path), nullStr(l.Method),
 		l.PromptTokens, l.CompletionToks, l.CachedTokens, l.TotalTokens,
-		l.Status, l.DurationMS, stream, nullStr(l.Error), nullStr(l.RequestID), detail); err != nil {
+		l.Status, l.DurationMS, l.FirstTokenMS, l.TokensPerSec, stream, nullStr(l.Error), nullStr(l.RequestID), detail); err != nil {
 		return err
 	}
 	if s.max > 0 {
@@ -434,7 +451,7 @@ func (s *RequestStore) Query(f QueryFilter, limit, offset int) ([]RequestLog, er
 	where, args := buildFilters(f)
 	rows, err := s.db.Query(
 		"SELECT id, time, key_name, key_id, model, upstream_model, provider, path, method, "+
-			"prompt_tokens, completion_tokens, cached_tokens, total_tokens, status, duration_ms, stream, error, request_id, has_detail FROM request_logs"+
+			"prompt_tokens, completion_tokens, cached_tokens, total_tokens, status, duration_ms, first_token_ms, tokens_per_sec, stream, error, request_id, has_detail FROM request_logs"+
 			where+" ORDER BY time DESC LIMIT ? OFFSET ?",
 		append(args, limit, offset)...)
 	if err != nil {
@@ -447,12 +464,13 @@ func (s *RequestStore) Query(f QueryFilter, limit, offset int) ([]RequestLog, er
 		var t int64
 		var id string
 		var keyName, keyID, model, upstreamModel, provider, path, method sql.NullString
-		var pt, ct, cat, tt, dur, stream int
+		var pt, ct, cat, tt, dur, ft, stream int
+		var tps float64
 		var status int
 		var hasDetail int
 		var errCol, rid sql.NullString
 		if err := rows.Scan(&id, &t, &keyName, &keyID, &model, &upstreamModel, &provider, &path, &method,
-			&pt, &ct, &cat, &tt, &status, &dur, &stream, &errCol, &rid, &hasDetail); err != nil {
+			&pt, &ct, &cat, &tt, &status, &dur, &ft, &tps, &stream, &errCol, &rid, &hasDetail); err != nil {
 			return nil, err
 		}
 		l = RequestLog{
@@ -461,6 +479,7 @@ func (s *RequestStore) Query(f QueryFilter, limit, offset int) ([]RequestLog, er
 			UpstreamModel: upstreamModel.String, Provider: provider.String,
 			Path: path.String, Method: method.String, PromptTokens: pt, CompletionToks: ct,
 			CachedTokens: cat, TotalTokens: tt, Status: status, DurationMS: dur,
+			FirstTokenMS: ft, TokensPerSec: tps,
 			Stream: stream == 1, Error: errCol.String, HasDetail: hasDetail == 1,
 			RequestID: rid.String,
 		}
@@ -479,6 +498,28 @@ func (s *RequestStore) Stats(f QueryFilter) (count, prompt, completion, cached, 
 			"COALESCE(SUM(cached_tokens),0), COALESCE(SUM(total_tokens),0) FROM request_logs"+where, args...).
 		Scan(&count, &prompt, &completion, &cached, &total)
 	return
+}
+
+// LatencyStats aggregates TTFT and output throughput over filtered rows.
+// Rows without a recorded first token (non-stream or failed requests) are
+// excluded from both averages; samples reports how many rows contributed.
+func (s *RequestStore) LatencyStats(f QueryFilter) (avgFirstTokenMS int64, avgTokensPerSec float64, samples int64, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	where, args := buildFilters(f)
+	var ttft, tps float64
+	err = s.db.QueryRow(
+		"SELECT COALESCE(AVG(CASE WHEN first_token_ms > 0 THEN first_token_ms END),0), "+
+			"COALESCE(AVG(CASE WHEN tokens_per_sec > 0 THEN tokens_per_sec END),0), "+
+			"COALESCE(SUM(CASE WHEN first_token_ms > 0 THEN 1 ELSE 0 END),0) "+
+			"FROM request_logs"+where, args...).
+		Scan(&ttft, &tps, &samples)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	avgFirstTokenMS = int64(math.Round(ttft))
+	avgTokensPerSec = math.Round(tps*10) / 10
+	return avgFirstTokenMS, avgTokensPerSec, samples, nil
 }
 
 // Clear removes all request logs.

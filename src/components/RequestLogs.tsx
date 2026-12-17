@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { RequestLog, RequestLogStats, VirtualKey, Provider } from "../types";
-import { RefreshCw, Filter, Activity, ArrowDownToLine, ArrowUpFromLine, Database, Cpu, FileSearch } from "lucide-react";
+import { RefreshCw, Filter, Activity, ArrowDownToLine, ArrowUpFromLine, Database, Cpu, FileSearch, Timer, Gauge } from "lucide-react";
 import { apiFetch } from "../lib/api";
 
 interface RequestLogsProps {
@@ -93,6 +93,15 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
   };
   const fmtTime = (ts: string) =>
     new Date(ts).toLocaleString([], { year: "2-digit", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const fmtDuration = (ms: number) => {
+    const v = ms || 0;
+    if (v <= 0) return "—";
+    return v < 1000 ? `${v}ms` : `${(v / 1000).toFixed(2)}s`;
+  };
+  const fmtSpeed = (tps?: number) => {
+    const v = tps || 0;
+    return v > 0 ? `${v.toFixed(1)} tok/s` : "—";
+  };
 
   return (
     <div className="space-y-4">
@@ -189,13 +198,15 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
       </div>
 
       {/* Stats summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
         {[
           { label: "Requests", value: fmtCompact(stats?.count || 0), icon: <Activity className="w-4 h-4" />, color: "text-neutral-700 bg-neutral-100" },
           { label: "Read", value: fmtCompact(stats?.promptTokens || 0), icon: <ArrowDownToLine className="w-4 h-4" />, color: "text-blue-700 bg-blue-50" },
           { label: "Cached", value: fmtCompact(stats?.cachedTokens || 0), icon: <Database className="w-4 h-4" />, color: "text-violet-700 bg-violet-50" },
           { label: "Write", value: fmtCompact(stats?.completionTokens || 0), icon: <ArrowUpFromLine className="w-4 h-4" />, color: "text-emerald-700 bg-emerald-50" },
-          { label: "Total", value: fmtCompact(stats?.totalTokens || 0), icon: <Cpu className="w-4 h-4" />, color: "text-amber-700 bg-amber-50" }
+          { label: "Total", value: fmtCompact(stats?.totalTokens || 0), icon: <Cpu className="w-4 h-4" />, color: "text-amber-700 bg-amber-50" },
+          { label: "Avg TTFT", value: fmtDuration(stats?.avgFirstTokenMs || 0), icon: <Timer className="w-4 h-4" />, color: "text-sky-700 bg-sky-50" },
+          { label: "Avg Speed", value: fmtSpeed(stats?.avgTokensPerSec), icon: <Gauge className="w-4 h-4" />, color: "text-rose-700 bg-rose-50" }
         ].map((s) => (
           <div key={s.label} className="bg-white border border-neutral-200 rounded-2xl shadow-sm p-4">
             <div className="flex items-center space-x-2">
@@ -220,7 +231,7 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse min-w-[980px]">
+            <table className="w-full text-left border-collapse min-w-[1120px]">
               <thead>
                 <tr className="border-b border-neutral-150 text-[10px] uppercase font-bold tracking-wider text-neutral-400">
                   <th className="py-3 pl-5 pr-3">Time</th>
@@ -234,7 +245,9 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
                   <th className="py-3 px-3 text-right">Write</th>
                   <th className="py-3 px-3 text-right">Total</th>
                   <th className="py-3 px-3 text-center">Status</th>
-                  <th className="py-3 pl-3 pr-5 text-right">Duration</th>
+                  <th className="py-3 px-3 text-right">Duration</th>
+                  <th className="py-3 px-3 text-right" title="Time to first content token (streaming requests)">TTFT</th>
+                  <th className="py-3 px-3 text-right" title="Output tokens per second over the generation window (streaming requests)">Speed</th>
                   <th className="py-3 pl-3 pr-5 text-center">Logs</th>
                 </tr>
               </thead>
@@ -278,7 +291,9 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
                       </span>
                       {log.stream && <span className="ml-1 text-[9px] text-neutral-400">stream</span>}
                     </td>
-                    <td className="py-2.5 pl-3 pr-5 text-right font-mono text-neutral-500 whitespace-nowrap">{log.durationMs}ms</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-neutral-500 whitespace-nowrap">{log.durationMs}ms</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-sky-700 whitespace-nowrap">{fmtDuration(log.firstTokenMs || 0)}</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-rose-600 whitespace-nowrap">{fmtSpeed(log.tokensPerSec)}</td>
                     <td className="py-2.5 pl-3 pr-5 text-center whitespace-nowrap">
                       {log.requestId && onViewLogs && log.hasDetail ? (
                         <button

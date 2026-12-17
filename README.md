@@ -15,7 +15,7 @@ Lightweight LLM API proxy with OpenAI-compatible endpoints and a web dashboard. 
 - **Disconnect Propagation** — Disconnect at any hop propagates to both ends to prevent hanging connections
 - **Web Dashboard** — React SPA for managing providers/keys, live logs, API Playground, and usage stats
 - **Model Hello Test** — One-click ⚡ `hello` probe: model names turn green/red in the Selected Models list
-- **SQLite Log Store** — System logs + request usage logs, filterable by key/model/provider/status/time
+- **SQLite Log Store** — System logs + request usage logs, filterable by key/model/provider/status/time; streaming rows record TTFT (time to first content token) and output speed (tok/s), with averages shown in the Request Logs dashboard
 - **Optional Admin Auth** — Password-protected dashboard
 - **Single Binary** — Go build with embedded frontend, no Node/Python runtime required
 

@@ -126,6 +126,9 @@ type UsageParser struct {
 	buf   string
 	Model string
 	Usage *Usage
+	// HasContent becomes true once a non-empty text delta has been seen,
+	// which is what the proxy uses to measure time-to-first-token.
+	HasContent bool
 }
 
 // Usage 是 OpenAI 风格的 token 统计。
@@ -163,6 +166,9 @@ func (p *UsageParser) Push(text string) {
 			if json.Unmarshal(payload, &inner) == nil && len(inner) > 0 {
 				raw = inner
 			}
+		}
+		if !p.HasContent && hasTextDelta(raw) {
+			p.HasContent = true
 		}
 		if v, ok := raw["model"]; ok {
 			var m string
@@ -232,6 +238,73 @@ func (p *UsageParser) Push(text string) {
 			p.Usage = &Usage{PromptTokens: pt, CompletionTokens: ct, CachedTokens: cached}
 		}
 	}
+}
+
+// hasTextDelta reports whether a single SSE data frame carries a non-empty
+// text/reasoning delta (Chat, Responses or Claude Messages shapes).
+func hasTextDelta(raw map[string]json.RawMessage) bool {
+	// Chat Completions: choices[].delta.content / reasoning_content, choices[].text
+	if v, ok := raw["choices"]; ok {
+		var choices []struct {
+			Delta struct {
+				Content          json.RawMessage `json:"content"`
+				ReasoningContent json.RawMessage `json:"reasoning_content"`
+				Reasoning        json.RawMessage `json:"reasoning"`
+				Text             json.RawMessage `json:"text"`
+			} `json:"delta"`
+			Text json.RawMessage `json:"text"`
+		}
+		if json.Unmarshal(v, &choices) == nil {
+			for _, c := range choices {
+				if hasNonEmptyText(c.Delta.Content) || hasNonEmptyText(c.Delta.ReasoningContent) ||
+					hasNonEmptyText(c.Delta.Reasoning) || hasNonEmptyText(c.Delta.Text) ||
+					hasNonEmptyText(c.Text) {
+					return true
+				}
+			}
+		}
+	}
+	// Responses API: delta (string) / text
+	if v, ok := raw["delta"]; ok {
+		if hasNonEmptyText(v) {
+			return true
+		}
+		// Claude Messages: delta.text / delta.thinking
+		var d struct {
+			Text     json.RawMessage `json:"text"`
+			Thinking json.RawMessage `json:"thinking"`
+		}
+		if json.Unmarshal(v, &d) == nil && (hasNonEmptyText(d.Text) || hasNonEmptyText(d.Thinking)) {
+			return true
+		}
+	}
+	if v, ok := raw["text"]; ok && hasNonEmptyText(v) {
+		return true
+	}
+	return false
+}
+
+// hasNonEmptyText accepts either a string or an array of text parts (multimodal
+// delta) and reports whether any of them carries non-empty text.
+func hasNonEmptyText(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s != ""
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &parts) == nil {
+		for _, p := range parts {
+			if p.Text != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ResolveTargetURL 构建上游目标 URL，行为对齐 Node 版本：

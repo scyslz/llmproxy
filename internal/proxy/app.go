@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -65,6 +66,7 @@ type handlerCtx struct {
 	keyName       string
 	reqModel      string
 	upstreamModel string
+	firstTokenMS  int
 	userAgent     string
 	anthropicBeta string
 	degradedFrom  []string
@@ -894,6 +896,12 @@ func (a *App) streamResponse(w http.ResponseWriter, r *http.Request, h *handlerC
 			body.Write(buf[:n])
 			if stream {
 				parser.Push(string(buf[:n]))
+				if h.firstTokenMS == 0 && parser.HasContent {
+					h.firstTokenMS = int(time.Since(h.start).Milliseconds())
+					if h.firstTokenMS < 1 {
+						h.firstTokenMS = 1
+					}
+				}
 			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				errMsg = "client closed connection"
@@ -1012,6 +1020,11 @@ func (a *App) logRequest(h *handlerCtx, provider, model string, status int,
 	if a.ReqLog == nil {
 		return
 	}
+	durMS := int(time.Since(h.start).Milliseconds())
+	tps := 0.0
+	if stream && h.firstTokenMS > 0 && completion > 0 && durMS > h.firstTokenMS {
+		tps = math.Round(float64(completion)*1000/float64(durMS-h.firstTokenMS)*10) / 10
+	}
 	rl := &logstore.RequestLog{
 		ID:             ShortID(),
 		Timestamp:      time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
@@ -1027,7 +1040,9 @@ func (a *App) logRequest(h *handlerCtx, provider, model string, status int,
 		CachedTokens:   cached,
 		TotalTokens:    total,
 		Status:         status,
-		DurationMS:     int(time.Since(h.start).Milliseconds()),
+		DurationMS:     durMS,
+		FirstTokenMS:   h.firstTokenMS,
+		TokensPerSec:   tps,
 		Stream:         stream,
 		Error:          errMsg,
 		RequestID:      h.requestID,

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"llmproxy/internal/convert"
 	"llmproxy/internal/domain"
@@ -270,6 +271,7 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 
 	reader := bufio.NewReader(res.Body)
 	var buf bytes.Buffer
+	var ttft UsageParser
 	for {
 		line, err := reader.ReadString('\n')
 		buf.WriteString(line)
@@ -290,6 +292,15 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 		}
 		if m := extractModelJSON([]byte(dataJSON)); m != "" {
 			upstreamModel = m
+		}
+		if h.firstTokenMS == 0 {
+			ttft.Push("data: " + dataJSON + "\n")
+			if ttft.HasContent {
+				h.firstTokenMS = int(time.Since(h.start).Milliseconds())
+				if h.firstTokenMS < 1 {
+					h.firstTokenMS = 1
+				}
+			}
 		}
 		for _, c := range transpileSSEEvent(st, dataJSON) {
 			if _, werr := w.Write([]byte(c)); werr != nil {
