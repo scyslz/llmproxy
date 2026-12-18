@@ -131,7 +131,7 @@ function RequestLogs({ virtualKeys, providers, onViewLogs }: RequestLogsProps) {
   };
   const fmtSpeed = (tps?: number) => {
     const v = tps || 0;
-    return v > 0 ? `${v.toFixed(1)} tok/s` : "—";
+    return v > 0 ? String(Math.round(v)) : "—";
   };
 
   return (
@@ -278,7 +278,7 @@ function RequestLogs({ virtualKeys, providers, onViewLogs }: RequestLogsProps) {
                   <th className="py-3 px-3 text-center">Status</th>
                   <th className="py-3 px-3 text-right">Duration</th>
                   <th className="py-3 px-3 text-right" title="Time to first content token (streaming requests)">TTFT</th>
-                  <th className="py-3 px-3 text-right" title="Output tokens per second over the generation window (streaming requests)">Speed</th>
+                  <th className="py-3 px-3 text-right" title="Output tokens per second (streaming requests)">Speed <span className="normal-case font-normal text-neutral-400">tok/s</span></th>
                   <th className="py-3 pl-3 pr-5 text-center">Logs</th>
                 </tr>
               </thead>
