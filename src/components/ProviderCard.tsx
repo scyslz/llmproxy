@@ -57,6 +57,24 @@ const PRESETS = [
   }
 ];
 
+const slugifyProviderId = (name: string) =>
+  name
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/^-+|-+$/g, "");
+
+// generateProviderId derives a unique provider id from the display name,
+// appending -2, -3, ... when the slug is already taken.
+const generateProviderId = (name: string, existingIds: string[], excludeId?: string | null) => {
+  const base = slugifyProviderId(name) || "provider";
+  const taken = new Set(existingIds.filter((id) => id && id !== excludeId));
+  if (!taken.has(base)) return base;
+  let n = 2;
+  while (taken.has(`${base}-${n}`)) n++;
+  return `${base}-${n}`;
+};
+
 export default function ProviderCard({
   providers,
   onEnable,
@@ -82,6 +100,9 @@ export default function ProviderCard({
   });
   const [showApiKeyId, setShowApiKeyId] = useState<string | null>(null);
   const [showApiKeyForm, setShowApiKeyForm] = useState(false);
+  // For new providers: once the user edits the ID manually, stop regenerating
+  // it from the display name. Display Name is the single source of truth.
+  const [idTouched, setIdTouched] = useState(false);
 
   // New states for API model fetching and keyword filtering
   const [isFetchingModels, setIsFetchingModels] = useState(false);
@@ -111,12 +132,15 @@ export default function ProviderCard({
     setModelKeyword("");
     setAvailableRemoteModels([]);
     setLimitDrafts({});
+    setIdTouched(false);
   };
+
+  const providerIds = providers.map((p) => p.id);
 
   const applyPreset = (preset: typeof PRESETS[0]) => {
     resetModalState();
     setFormData({
-      id: preset.id,
+      id: generateProviderId(preset.name, providerIds),
       name: preset.name,
       baseUrl: preset.baseUrl,
       apiKey: "",
@@ -571,28 +595,48 @@ export default function ProviderCard({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-neutral-700">Unique Provider ID</label>
-                <input
-                  type="text"
-                  required
-                  disabled={isEditing !== "new"}
-                  placeholder="e.g. deepseek, gemini"
-                  value={formData.id}
-                  onChange={(e) => setFormData({ ...formData, id: e.target.value })}
-                  className="w-full bg-white border border-neutral-300 rounded-xl px-3.5 py-2 text-sm text-neutral-800 outline-none focus:border-neutral-500 focus:ring-1 focus:ring-neutral-500 disabled:bg-neutral-100 disabled:text-neutral-400 font-mono shadow-2xs"
-                />
-              </div>
-
-              <div className="space-y-1.5">
                 <label className="text-xs font-semibold text-neutral-700">Display Name</label>
                 <input
                   type="text"
                   required
                   placeholder="e.g. OpenAI Production"
                   value={formData.name}
-                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                  onChange={(e) => {
+                    const name = e.target.value;
+                    setFormData((prev) => ({
+                      ...prev,
+                      name,
+                      ...(isEditing === "new" && !idTouched
+                        ? { id: name.trim() ? generateProviderId(name, providerIds) : "" }
+                        : {}),
+                    }));
+                  }}
                   className="w-full bg-white border border-neutral-300 rounded-xl px-3.5 py-2 text-sm text-neutral-800 outline-none focus:border-neutral-500 focus:ring-1 focus:ring-neutral-500 shadow-2xs"
                 />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-semibold text-neutral-700">Unique Provider ID</label>
+                <input
+                  type="text"
+                  disabled={isEditing !== "new"}
+                  placeholder="Auto from Display Name"
+                  value={formData.id}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setIdTouched(raw.trim().length > 0);
+                    setFormData((prev) => {
+                      const next = { ...prev, id: raw };
+                      // Clearing a manual ID falls back to auto-generation from the name.
+                      if (isEditing === "new" && raw.trim().length === 0) {
+                        next.id = prev.name.trim() ? generateProviderId(prev.name, providerIds) : "";
+                      }
+                      return next;
+                    });
+                  }}
+                  className="w-full bg-white border border-neutral-300 rounded-xl px-3.5 py-2 text-sm text-neutral-800 outline-none focus:border-neutral-500 focus:ring-1 focus:ring-neutral-500 disabled:bg-neutral-100 disabled:text-neutral-400 font-mono shadow-2xs"
+                />
+                <p className="text-[10px] text-neutral-500">Auto-generated from Display Name; edit to override, clear to regenerate.</p>
               </div>
             </div>
 
@@ -1053,10 +1097,10 @@ export default function ProviderCard({
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between text-neutral-500 text-[11px]">
-                    <span>API Key Storage:</span>
-                    <div className="flex items-center space-x-1">
-                      <span className="font-semibold font-mono text-neutral-700">
+                  <div className="flex items-center justify-between gap-2 text-neutral-500 text-[11px]">
+                    <span className="shrink-0">API Key:</span>
+                    <div className="flex items-center space-x-1 min-w-0">
+                      <span className="font-semibold font-mono text-neutral-700 min-w-0 break-all text-right">
                         {hasKey ? (
                           showApiKeyId === p.id ? (
                             p.apiKey
@@ -1070,7 +1114,7 @@ export default function ProviderCard({
                       {hasKey && (
                         <button
                           onClick={() => setShowApiKeyId(showApiKeyId === p.id ? null : p.id)}
-                          className="text-neutral-400 hover:text-neutral-700 p-0.5 cursor-pointer"
+                          className="text-neutral-400 hover:text-neutral-700 p-0.5 cursor-pointer shrink-0"
                           title={showApiKeyId === p.id ? "Hide key" : "Show key"}
                         >
                           {showApiKeyId === p.id ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
