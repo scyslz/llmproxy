@@ -86,17 +86,37 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
   const fmtNum = (n: number) => (n || 0).toLocaleString();
   const fmtCompact = (n: number) => {
     const v = n || 0;
-    if (v >= 1e9) return (v / 1e9).toFixed(2).replace(/\.?0+$/, "") + "G";
-    if (v >= 1e6) return (v / 1e6).toFixed(2).replace(/\.?0+$/, "") + "M";
-    if (v >= 1e3) return (v / 1e3).toFixed(2).replace(/\.?0+$/, "") + "K";
-    return String(v);
+    const units = ["", "K", "M", "G"];
+    let scaled = v;
+    let i = 0;
+    while (scaled >= 1000 && i < units.length - 1) {
+      scaled /= 1000;
+      i++;
+    }
+    if (i === 0) return String(Math.round(scaled));
+    // 四舍五入后进位到 1000 时再升一级，避免出现 "1000.0K"
+    if (Number(scaled.toFixed(1)) >= 1000 && i < units.length - 1) {
+      scaled /= 1000;
+      i++;
+    }
+    return scaled.toFixed(1) + units[i];
   };
   const fmtTime = (ts: string) =>
     new Date(ts).toLocaleString([], { year: "2-digit", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  const fmtDuration = (ms: number) => {
+  // 自动按 ms / s / min 换算并保留一位小数；zeroAsDash 用于“无数据”场景（如 TTFT）
+  const fmtDuration = (ms: number, zeroAsDash = false) => {
     const v = ms || 0;
-    if (v <= 0) return "—";
-    return v < 1000 ? `${v}ms` : `${(v / 1000).toFixed(2)}s`;
+    if (v <= 0) return zeroAsDash ? "—" : "0ms";
+    if (v < 1000) {
+      const r = Math.round(v);
+      return r < 1000 ? `${r}ms` : "1.0s";
+    }
+    if (v < 60000) {
+      const s = v / 1000;
+      if (Number(s.toFixed(1)) >= 60) return `${(v / 60000).toFixed(1)}min`;
+      return `${s.toFixed(1)}s`;
+    }
+    return `${(v / 60000).toFixed(1)}min`;
   };
   const fmtSpeed = (tps?: number) => {
     const v = tps || 0;
@@ -205,7 +225,7 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
           { label: "Cached", value: fmtCompact(stats?.cachedTokens || 0), icon: <Database className="w-4 h-4" />, color: "text-violet-700 bg-violet-50" },
           { label: "Write", value: fmtCompact(stats?.completionTokens || 0), icon: <ArrowUpFromLine className="w-4 h-4" />, color: "text-emerald-700 bg-emerald-50" },
           { label: "Total", value: fmtCompact(stats?.totalTokens || 0), icon: <Cpu className="w-4 h-4" />, color: "text-amber-700 bg-amber-50" },
-          { label: "Avg TTFT", value: fmtDuration(stats?.avgFirstTokenMs || 0), icon: <Timer className="w-4 h-4" />, color: "text-sky-700 bg-sky-50" },
+          { label: "Avg TTFT", value: fmtDuration(stats?.avgFirstTokenMs || 0, true), icon: <Timer className="w-4 h-4" />, color: "text-sky-700 bg-sky-50" },
           { label: "Avg Speed", value: fmtSpeed(stats?.avgTokensPerSec), icon: <Gauge className="w-4 h-4" />, color: "text-rose-700 bg-rose-50" }
         ].map((s) => (
           <div key={s.label} className="bg-white border border-neutral-200 rounded-2xl shadow-sm p-4">
@@ -281,18 +301,18 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
                         <span className="text-neutral-300 text-[10px]">—</span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-neutral-700">{fmtNum(log.promptTokens)}</td>
-                    <td className="py-2.5 px-3 text-right font-mono text-violet-600">{fmtNum(log.cachedTokens)}</td>
-                    <td className="py-2.5 px-3 text-right font-mono text-emerald-700">{fmtNum(log.completionTokens)}</td>
-                    <td className="py-2.5 px-3 text-right font-mono font-bold text-neutral-800">{fmtNum(log.totalTokens)}</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-neutral-700" title={fmtNum(log.promptTokens)}>{fmtCompact(log.promptTokens)}</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-violet-600" title={fmtNum(log.cachedTokens)}>{fmtCompact(log.cachedTokens)}</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-emerald-700" title={fmtNum(log.completionTokens)}>{fmtCompact(log.completionTokens)}</td>
+                    <td className="py-2.5 px-3 text-right font-mono font-bold text-neutral-800" title={fmtNum(log.totalTokens)}>{fmtCompact(log.totalTokens)}</td>
                     <td className="py-2.5 px-3 text-center">
                       <span className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold ${log.status >= 200 && log.status < 300 ? "bg-emerald-100 text-emerald-700" : log.status >= 400 ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-700"}`}>
                         {log.status || "ERR"}
                       </span>
                       {log.stream && <span className="ml-1 text-[9px] text-neutral-400">stream</span>}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-mono text-neutral-500 whitespace-nowrap">{log.durationMs}ms</td>
-                    <td className="py-2.5 px-3 text-right font-mono text-sky-700 whitespace-nowrap">{fmtDuration(log.firstTokenMs || 0)}</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-neutral-500 whitespace-nowrap" title={`${fmtNum(log.durationMs)} ms`}>{fmtDuration(log.durationMs)}</td>
+                    <td className="py-2.5 px-3 text-right font-mono text-sky-700 whitespace-nowrap" title={log.firstTokenMs ? `${fmtNum(log.firstTokenMs)} ms` : undefined}>{fmtDuration(log.firstTokenMs || 0, true)}</td>
                     <td className="py-2.5 px-3 text-right font-mono text-rose-600 whitespace-nowrap">{fmtSpeed(log.tokensPerSec)}</td>
                     <td className="py-2.5 pl-3 pr-5 text-center whitespace-nowrap">
                       {log.requestId && onViewLogs && log.hasDetail ? (
