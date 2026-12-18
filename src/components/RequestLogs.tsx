@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef, memo } from "react";
 import { RequestLog, RequestLogStats, VirtualKey, Provider } from "../types";
 import { RefreshCw, Filter, Activity, ArrowDownToLine, ArrowUpFromLine, Database, Cpu, FileSearch, Timer, Gauge } from "lucide-react";
 import { apiFetch } from "../lib/api";
@@ -9,15 +9,16 @@ interface RequestLogsProps {
   onViewLogs?: (requestId: string, hasDetail: boolean) => void;
 }
 
-export default function RequestLogs({ virtualKeys, providers, onViewLogs }: RequestLogsProps) {
+function RequestLogs({ virtualKeys, providers, onViewLogs }: RequestLogsProps) {
   const [logs, setLogs] = useState<RequestLog[]>([]);
   const [stats, setStats] = useState<RequestLogStats | null>(null);
   const [loading, setLoading] = useState(false);
+  const seqRef = useRef(0);
   const [keyFilter, setKeyFilter] = useState("");
   const [providerFilter, setProviderFilter] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
-  const [timeRange, setTimeRange] = useState("all");
+  const [timeRange, setTimeRange] = useState("thismonth");
   const [page, setPage] = useState(1);
   const PAGE_SIZE = 20;
 
@@ -29,7 +30,8 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
     { id: "24h", label: "Last 24 hours" },
     { id: "7d", label: "Last 7 days" },
     { id: "1mo", label: "Last 1 month" },
-    { id: "today", label: "Today" }
+    { id: "today", label: "Today" },
+    { id: "thismonth", label: "This Month" }
   ];
 
   const buildQuery = useCallback((p: number) => {
@@ -43,6 +45,8 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
       let from: Date | null = null;
       if (timeRange === "today") {
         from = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      } else if (timeRange === "thismonth") {
+        from = new Date(now.getFullYear(), now.getMonth(), 1);
       } else {
         const minutes: Record<string, number> = { "15m": 15, "1h": 60, "6h": 360, "24h": 1440, "7d": 10080, "1mo": 43200 };
         if (minutes[timeRange]) from = new Date(now.getTime() - minutes[timeRange] * 60000);
@@ -55,14 +59,21 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
   }, [keyFilter, providerFilter, modelFilter, statusFilter, timeRange]);
 
   const fetchLogs = useCallback(async (p: number) => {
+    const seq = ++seqRef.current;
     try {
       const q = buildQuery(p);
       const [logsRes, statsRes] = await Promise.all([
         apiFetch(`/api/request-logs?${q}`),
         apiFetch(`/api/request-logs/stats?${q}`)
       ]);
-      if (logsRes.ok) setLogs(await logsRes.json());
-      if (statsRes.ok) setStats(await statsRes.json());
+      const [logsData, statsData] = await Promise.all([
+        logsRes.ok ? logsRes.json() : null,
+        statsRes.ok ? statsRes.json() : null,
+      ]);
+      // 忽略过期响应：快速切换分页/筛选时只采用最后一次请求的结果。
+      if (seq !== seqRef.current) return;
+      if (logsData) setLogs(logsData);
+      if (statsData) setStats(statsData);
     } catch {
       // ignore polling errors
     }
@@ -381,3 +392,6 @@ export default function RequestLogs({ virtualKeys, providers, onViewLogs }: Requ
     </div>
   );
 }
+
+// 父组件每 2.5s 轮询系统日志会重渲染；这里避免 Usage 表格跟着重绘。
+export default memo(RequestLogs);

@@ -138,6 +138,11 @@ export default function App() {
     return () => clearInterval(interval);
   }, [isPollingLogs, enableAdminAuth, isAuthenticated]);
 
+  const handleViewLogs = useCallback((rid: string) => {
+    setViewRequestId(rid);
+    setActiveTab("logs");
+  }, []);
+
   // Provider operations
   const handleEnableProvider = async (id: string) => {
     try {
@@ -481,10 +486,7 @@ export default function App() {
               <RequestLogs
                   virtualKeys={virtualKeys}
                   providers={providers}
-                  onViewLogs={(rid) => {
-                    setViewRequestId(rid);
-                    setActiveTab("logs");
-                  }}
+                  onViewLogs={handleViewLogs}
                 />
             </motion.div>
           )}

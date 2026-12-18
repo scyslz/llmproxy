@@ -73,9 +73,10 @@ type SystemStore struct {
 
 // RequestStore persists per-request usage logs.
 type RequestStore struct {
-	mu  sync.RWMutex
-	db  *sql.DB
-	max int
+	mu    sync.RWMutex
+	db    *sql.DB
+	max   int
+	count int // cached row count so Insert doesn't COUNT(*) the whole table
 }
 
 func openDB(path string) (*sql.DB, error) {
@@ -138,6 +139,11 @@ func OpenSystem(path string) (*SystemStore, error) {
 		return nil, err
 	}
 	if err := ensureColumn(db, "system_logs", "request_id", "request_id TEXT"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// Index after ensureColumn so legacy tables upgraded above also get it.
+	if _, err := db.Exec("CREATE INDEX IF NOT EXISTS idx_syslog_request_id ON system_logs(request_id)"); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -366,8 +372,12 @@ func OpenRequest(path string, max int) (*RequestStore, error) {
 			has_detail INTEGER NOT NULL DEFAULT 0
 		);
 		CREATE INDEX IF NOT EXISTS idx_req_time ON request_logs(time);
-		CREATE INDEX IF NOT EXISTS idx_req_key ON request_logs(key_name);
-		CREATE INDEX IF NOT EXISTS idx_req_model ON request_logs(model);
+		CREATE INDEX IF NOT EXISTS idx_req_key_time ON request_logs(key_name, time);
+		CREATE INDEX IF NOT EXISTS idx_req_model_time ON request_logs(model, time);
+		CREATE INDEX IF NOT EXISTS idx_req_provider_time ON request_logs(provider, time);
+		CREATE INDEX IF NOT EXISTS idx_req_status_time ON request_logs(status, time);
+		DROP INDEX IF EXISTS idx_req_key;
+		DROP INDEX IF EXISTS idx_req_model;
 	`); err != nil {
 		db.Close()
 		return nil, err
@@ -395,7 +405,9 @@ func OpenRequest(path string, max int) (*RequestStore, error) {
 	if max <= 0 {
 		max = 100000
 	}
-	return &RequestStore{db: db, max: max}, nil
+	var count int
+	_ = db.QueryRow("SELECT COUNT(*) FROM request_logs").Scan(&count)
+	return &RequestStore{db: db, max: max, count: count}, nil
 }
 
 func (s *RequestStore) SetMax(max int) {
@@ -432,13 +444,21 @@ func (s *RequestStore) Insert(l *RequestLog) error {
 		l.Status, l.DurationMS, l.FirstTokenMS, l.TokensPerSec, stream, nullStr(l.Error), nullStr(l.RequestID), detail); err != nil {
 		return err
 	}
-	if s.max > 0 {
-		var count int
-		if err := s.db.QueryRow("SELECT COUNT(*) FROM request_logs").Scan(&count); err == nil && count > s.max {
-			excess := count - s.max
-			_, _ = s.db.Exec(
-				"DELETE FROM request_logs WHERE id IN (SELECT id FROM request_logs ORDER BY time ASC LIMIT ?)",
-				excess)
+	s.count++
+	if s.max > 0 && s.count > s.max {
+		excess := s.count - s.max
+		if res, derr := s.db.Exec(
+			"DELETE FROM request_logs WHERE id IN (SELECT id FROM request_logs ORDER BY time ASC LIMIT ?)",
+			excess); derr == nil {
+			if n, aerr := res.RowsAffected(); aerr == nil {
+				s.count -= int(n)
+			}
+		} else {
+			// Keep count in sync even if trimming failed so the next insert retries.
+			var actual int
+			if serr := s.db.QueryRow("SELECT COUNT(*) FROM request_logs").Scan(&actual); serr == nil {
+				s.count = actual
+			}
 		}
 	}
 	return nil
@@ -488,38 +508,41 @@ func (s *RequestStore) Query(f QueryFilter, limit, offset int) ([]RequestLog, er
 	return out, rows.Err()
 }
 
-// Stats aggregates token usage over filtered rows.
-func (s *RequestStore) Stats(f QueryFilter) (count, prompt, completion, cached, total int64, err error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	where, args := buildFilters(f)
-	err = s.db.QueryRow(
-		"SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), "+
-			"COALESCE(SUM(cached_tokens),0), COALESCE(SUM(total_tokens),0) FROM request_logs"+where, args...).
-		Scan(&count, &prompt, &completion, &cached, &total)
-	return
-}
-
-// LatencyStats aggregates TTFT and output throughput over filtered rows.
-// Rows without a recorded first token (non-stream or failed requests) are
-// excluded from both averages; samples reports how many rows contributed.
-func (s *RequestStore) LatencyStats(f QueryFilter) (avgFirstTokenMS int64, avgTokensPerSec float64, samples int64, err error) {
+// StatsSummary aggregates token usage, request count and latency metrics in a
+// single scan of the filtered rows. Rows without a recorded first token
+// (non-stream or failed requests) are excluded from the latency averages.
+func (s *RequestStore) StatsSummary(f QueryFilter) (count, prompt, completion, cached, total, avgFirstTokenMS int64, avgTokensPerSec float64, samples int64, err error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	where, args := buildFilters(f)
 	var ttft, tps float64
 	err = s.db.QueryRow(
-		"SELECT COALESCE(AVG(CASE WHEN first_token_ms > 0 THEN first_token_ms END),0), "+
+		"SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), "+
+			"COALESCE(SUM(cached_tokens),0), COALESCE(SUM(total_tokens),0), "+
+			"COALESCE(AVG(CASE WHEN first_token_ms > 0 THEN first_token_ms END),0), "+
 			"COALESCE(AVG(CASE WHEN tokens_per_sec > 0 THEN tokens_per_sec END),0), "+
 			"COALESCE(SUM(CASE WHEN first_token_ms > 0 THEN 1 ELSE 0 END),0) "+
 			"FROM request_logs"+where, args...).
-		Scan(&ttft, &tps, &samples)
+		Scan(&count, &prompt, &completion, &cached, &total, &ttft, &tps, &samples)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, 0, 0, 0, 0, err
 	}
 	avgFirstTokenMS = int64(math.Round(ttft))
 	avgTokensPerSec = math.Round(tps*10) / 10
-	return avgFirstTokenMS, avgTokensPerSec, samples, nil
+	return count, prompt, completion, cached, total, avgFirstTokenMS, avgTokensPerSec, samples, nil
+}
+
+// Stats aggregates token usage over filtered rows.
+func (s *RequestStore) Stats(f QueryFilter) (count, prompt, completion, cached, total int64, err error) {
+	count, prompt, completion, cached, total, _, _, _, err = s.StatsSummary(f)
+	return
+}
+
+// LatencyStats aggregates TTFT and output throughput over filtered rows.
+// samples reports how many rows contributed.
+func (s *RequestStore) LatencyStats(f QueryFilter) (avgFirstTokenMS int64, avgTokensPerSec float64, samples int64, err error) {
+	_, _, _, _, _, avgFirstTokenMS, avgTokensPerSec, samples, err = s.StatsSummary(f)
+	return
 }
 
 // Clear removes all request logs.
@@ -529,6 +552,7 @@ func (s *RequestStore) Clear() error {
 	if _, err := s.db.Exec("DELETE FROM request_logs"); err != nil {
 		return err
 	}
+	s.count = 0
 	// Checkpoint then VACUUM so the on-disk size reflects reality.
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	_, _ = s.db.Exec("VACUUM")

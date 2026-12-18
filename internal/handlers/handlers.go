@@ -584,12 +584,7 @@ func (m *Manager) HandleRequestLogsStats(w http.ResponseWriter, r *http.Request)
 			f.To = &ms
 		}
 	}
-	count, prompt, completion, cached, total, err := m.ReqStore.Stats(f)
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
-		return
-	}
-	avgTTFT, avgTPS, timedCount, err := m.ReqStore.LatencyStats(f)
+	count, prompt, completion, cached, total, avgTTFT, avgTPS, timedCount, err := m.ReqStore.StatsSummary(f)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
