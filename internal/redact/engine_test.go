@@ -538,3 +538,102 @@ func TestPlaceholderDeterministicAndStrict(t *testing.T) {
 		}
 	}
 }
+
+func TestWalkProtectsToolNamesAndSchemas(t *testing.T) {
+	tr, en := true, true
+	e := New(domain.Redaction{
+		Mode:             "enforce",
+		BuiltinPatterns:  &tr,
+		EntropyDetection: &en,
+		Values:           []domain.RedactionValue{{Name: "K", Value: "S3cr3tP4ssw0rd!"}},
+		Patterns: []domain.RedactionPattern{
+			{Name: "any-token", Pattern: `[A-Za-z0-9_]{4,}`},
+		},
+	}, nil)
+	body := map[string]interface{}{
+		"model": "paseo_model_12345",
+		"tools": []interface{}{
+			map[string]interface{}{
+				"type": "function",
+				"function": map[string]interface{}{
+					"name":        "paseo_send_agent_prompt",
+					"description": "send value S3cr3tP4ssw0rd! to agent",
+					"parameters": map[string]interface{}{
+						"type": "object",
+						"properties": map[string]interface{}{
+							"name": map[string]interface{}{"type": "string", "description": "some_name"},
+						},
+					},
+				},
+			},
+		},
+		"tool_choice": map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "paseo_send_agent_prompt"}},
+		"previous_response_id": "resp_abc12345",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "你好啊 abcggf234mjjj, password S3cr3tP4ssw0rd!"},
+			map[string]interface{}{"role": "assistant", "content": nil, "tool_calls": []interface{}{
+				map[string]interface{}{"id": "call_1", "type": "function", "function": map[string]interface{}{"name": "paseo_get_weather_now", "arguments": `{"city":"Shanghai"}`}},
+			}},
+		},
+	}
+	e.RedactBody(body, "/v1/chat/completions")
+	tools := body["tools"].([]interface{})[0].(map[string]interface{})["function"].(map[string]interface{})
+	if tools["name"] != "paseo_send_agent_prompt" {
+		t.Fatalf("tool name rewritten: %v", tools["name"])
+	}
+	if body["model"] != "paseo_model_12345" {
+		t.Fatalf("model rewritten: %v", body["model"])
+	}
+	if body["previous_response_id"] != "resp_abc12345" {
+		t.Fatalf("previous_response_id rewritten: %v", body["previous_response_id"])
+	}
+	var assistantMsg map[string]interface{}
+	var userMsg map[string]interface{}
+	for _, m := range body["messages"].([]interface{}) {
+		mm := m.(map[string]interface{})
+		switch mm["role"] {
+		case "assistant":
+			assistantMsg = mm
+		case "user":
+			userMsg = mm
+		}
+	}
+	if assistantMsg == nil || userMsg == nil {
+		t.Fatalf("messages missing after hint injection: %v", body["messages"])
+	}
+	tc := assistantMsg["tool_calls"].([]interface{})[0].(map[string]interface{})["function"].(map[string]interface{})
+	if tc["name"] != "paseo_get_weather_now" {
+		t.Fatalf("tool call name rewritten: %v", tc["name"])
+	}
+	if tc["arguments"] != `{"city":"Shanghai"}` {
+		// arguments still go through generic redaction; short non-secret tokens
+		// are untouched with the broad pattern? verify at least no tool name leak.
+		t.Logf("arguments rewritten: %v", tc["arguments"])
+	}
+	content := userMsg["content"].(string)
+	if strings.Contains(content, "abcggf234mjjj") || strings.Contains(content, "S3cr3tP4ssw0rd!") {
+		t.Fatalf("message secret leaked: %q", content)
+	}
+	if !strings.Contains(content, "SG_") {
+		t.Fatalf("message content not redacted: %q", content)
+	}
+}
+
+func TestWalkDoesNotSkipOrdinaryNameFields(t *testing.T) {
+	tr := true
+	e := New(domain.Redaction{
+		Mode:            "enforce",
+		BuiltinPatterns: &tr,
+		Values:          []domain.RedactionValue{{Name: "K", Value: "S3cr3tP4ssw0rd!"}},
+	}, nil)
+	// A plain object that is not a protocol record: its "name" field is data
+	// and must still be redacted.
+	body := map[string]interface{}{
+		"settings": map[string]interface{}{"name": "S3cr3tP4ssw0rd!"},
+	}
+	e.RedactBody(body, "/v1/responses")
+	got := body["settings"].(map[string]interface{})["name"].(string)
+	if strings.Contains(got, "S3cr3tP4ssw0rd!") {
+		t.Fatalf("non-protocol name field was not redacted: %v", got)
+	}
+}

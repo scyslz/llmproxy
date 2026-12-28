@@ -1068,6 +1068,57 @@ func (e *Engine) LastSummary() string {
 	return e.lastSummary
 }
 
+// structuralKeys are request field names that carry protocol identifiers or
+// control values rather than user content. Rewriting them would break
+// upstream routing, tool-name validation, or protocol state.
+var structuralKeys = map[string]bool{
+	"model":                true,
+	"tool_choice":          true,
+	"previous_response_id": true,
+	"prompt_cache_key":     true,
+	"call_id":              true,
+	"tool_call_id":         true,
+	"tool_use_id":          true,
+	"response_id":          true,
+	"conversation":         true,
+	"encoding_name":        true,
+	"service_tier":         true,
+}
+
+// structuralSubtrees are request subtrees that must stay byte-identical so
+// tools and structured-output schemas remain valid for the upstream model.
+var structuralSubtrees = map[string]bool{
+	"tools":           true,
+	"functions":       true,
+	"response_format": true,
+	"parameters":      true,
+	"input_schema":    true,
+	"json_schema":     true,
+}
+
+// structuralObjectFields are fields of message/tool/request objects where a
+// string identifies protocol structure (role, type, name, id, mode, ...).
+// They are skipped only on objects that have an explicit "role" or "type"
+// field; tool names in particular must match tools[].name or upstream
+// validation fails (e.g. 400 tool name invalid or duplicated).
+var structuralObjectFields = map[string]bool{
+	"role":         true,
+	"type":         true,
+	"name":         true,
+	"id":           true,
+	"strict":       true,
+	"tool_choice":  true,
+	"status":       true,
+	"namespace":    true,
+}
+
+// walk redacts string values in the request body while preserving protocol
+// structure. Field names in structuralKeys/structuralSubtrees are skipped
+// everywhere. Other fields named in structuralObjectFields are skipped when
+// the object is a protocol record identified by its shape:
+//   - has "role": chat message (skip role, name, tool_call_id, ...)
+//   - has "type": typed content/tool/call record (skip type, name, id, ...)
+//   - has "arguments" or "input": tool call/definition (skip name, id, ...)
 func (e *Engine) walk(v interface{}, store bool, report map[string]int) {
 	redactStr := func(s string) string {
 		out, added := e.redactString(s, store && e.Enforce(), report)
@@ -1078,9 +1129,16 @@ func (e *Engine) walk(v interface{}, store bool, report map[string]int) {
 	}
 	switch x := v.(type) {
 	case map[string]interface{}:
+		_, hasRole := x["role"]
+		_, hasType := x["type"]
+		_, hasArgs := x["arguments"]
+		_, hasInput := x["input"]
+		protoObject := hasRole || hasType || hasArgs || hasInput
 		for k, val := range x {
-			// Never rewrite the model identifier; upstream routing depends on it.
-			if k == "model" {
+			if structuralKeys[k] || structuralSubtrees[k] {
+				continue
+			}
+			if protoObject && structuralObjectFields[k] {
 				continue
 			}
 			if s, ok := val.(string); ok {
