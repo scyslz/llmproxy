@@ -802,7 +802,57 @@ func isIdentifierLike(tok string) bool {
 	if (hasLower || hasUpper) && !hasDigit && !hasSym {
 		return true
 	}
+	if strings.ContainsAny(tok, "_-@#%^&+=") {
+		return false
+	}
+	if isWordLike(tok) {
+		return true
+	}
 	return false
+}
+
+// isWordLike reports whether tok reads as a natural-language word or camelCase
+// identifier: only ASCII letters, with no more than one case transition and
+// no long run of alternating case. Random secrets mix cases/digits freely.
+func isWordLike(tok string) bool {
+	transitions := 0
+	upperRun, lowerRun := 0, 0
+	var prev byte
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			lowerRun++
+			if lowerRun > 2 {
+				upperRun = 0
+			}
+			if prev >= 'A' && prev <= 'Z' {
+				transitions++
+			}
+		case c >= 'A' && c <= 'Z':
+			upperRun++
+			if upperRun > 2 {
+				lowerRun = 0
+			}
+			if prev >= 'a' && prev <= 'z' {
+				transitions++
+			}
+		default:
+			return false
+		}
+		prev = c
+	}
+	if transitions > 1 {
+		return false
+	}
+	// Words are mostly lowercase letters (allow acronyms and CamelCase words).
+	lower := 0
+	for i := 0; i < len(tok); i++ {
+		if tok[i] >= 'a' && tok[i] <= 'z' {
+			lower++
+		}
+	}
+	return lower >= len(tok)-2
 }
 
 // isHighEntropyToken reports whether a token looks like a random credential:
@@ -1102,14 +1152,14 @@ var structuralSubtrees = map[string]bool{
 // field; tool names in particular must match tools[].name or upstream
 // validation fails (e.g. 400 tool name invalid or duplicated).
 var structuralObjectFields = map[string]bool{
-	"role":         true,
-	"type":         true,
-	"name":         true,
-	"id":           true,
-	"strict":       true,
-	"tool_choice":  true,
-	"status":       true,
-	"namespace":    true,
+	"role":        true,
+	"type":        true,
+	"name":        true,
+	"id":          true,
+	"strict":      true,
+	"tool_choice": true,
+	"status":      true,
+	"namespace":   true,
 }
 
 // walk redacts string values in the request body while preserving protocol

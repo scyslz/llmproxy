@@ -637,3 +637,29 @@ func TestWalkDoesNotSkipOrdinaryNameFields(t *testing.T) {
 		t.Fatalf("non-protocol name field was not redacted: %v", got)
 	}
 }
+
+func TestEntropySkipsWordsAndIdentifiers(t *testing.T) {
+	tr, en := true, true
+	e := New(domain.Redaction{
+		Mode:             "enforce",
+		BuiltinPatterns:  &tr,
+		EntropyDetection: &en,
+		EntropyMinLength: 8,
+		EntropyMinChars:  4,
+	}, nil)
+	// Plain English words and code identifiers must never be redacted.
+	for _, s := range []string{
+		"allegation", "whitespace", "multiplied", "placeholder", "PascalCaseName",
+		"defaultValue", "requiredFields", "calculator", "REQUIREDLY",
+	} {
+		if out, _ := e.RedactString(s); out != s {
+			t.Errorf("word/identifier redacted: %q -> %q", s, out)
+		}
+	}
+	// Mixed-case-with-digits and random bare tokens still are.
+	for _, s := range []string{"abcggf234mjjj", "xK9mPq2vRt7Lw4nBz8Qf3jHs", "SuperSecret123!x"} {
+		if out, _ := e.RedactString(s); out == s {
+			t.Errorf("secret not redacted: %q", s)
+		}
+	}
+}
