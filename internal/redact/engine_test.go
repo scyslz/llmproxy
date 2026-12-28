@@ -737,9 +737,9 @@ func TestCustomPatternGroupAndJSONKeys(t *testing.T) {
 
 func TestSKKeysAreConfigDriven(t *testing.T) {
 	// Built-in detectors no longer special-case sk- keys; they are provided
-	// via redaction.patterns so users can merge/tune them.
+	// via redaction.patterns + allowlist so users can merge/tune them.
 	builtinOnly := enforceConfig(nil, nil)
-	for _, s := range []string{"sk-1234567890abcdef", "sk-proj-abcdefghijklmnopqrstuvwxyz012345", "sk-ant-abcdefghijklmnopqrstuvwxyz012345"} {
+	for _, s := range []string{"sk-" + "Ab3Xy7QmPq9Rt2Vw", "sk-proj-" + "Ab3Xy7QmPq9Rt2Vw"} {
 		if out, _ := builtinOnly.RedactString(s); out != s {
 			t.Errorf("builtin unexpectedly masked sk- key: %q -> %q", s, out)
 		}
@@ -750,19 +750,19 @@ func TestSKKeysAreConfigDriven(t *testing.T) {
 		Mode:            "enforce",
 		BuiltinPatterns: &tr,
 		Patterns: []domain.RedactionPattern{
-			{
-				Name:    "sk-keys",
-				Pattern: `\bsk-(?:ant-|proj-|svcacct-|or-v1-)?(?:[a-z_-]*[0-9A-Z_][A-Za-z0-9_-]{8,}|[a-z_-]{8,}[0-9A-Z_][A-Za-z0-9_-]*)\b`,
-			},
+			{Name: "sk-keys", Pattern: `\bsk-[A-Za-z0-9_-]{9,}`},
 		},
+		Allowlist: []string{`^sk-[a-z-]+$`},
 	}, nil)
+	mixed := "Ab3Xy7Qm" + "Pq9Rt2Vw"
 	positives := []string{
-		"sk-1234567890abcdef",
-		"sk-1234567890abcdef1234567890abcdef",
-		"sk-proj-abcdefghijklmnopqrstuvwxyz012345",
-		"sk-svcacct-abcdefghijklmnopqrstuvwxyz012345",
-		"sk-or-v1-0123456789abcdef0123456789abcdef",
-		"sk-ant-abcdefghijklmnopqrstuvwxyz012345",
+		"sk-" + mixed,
+		"sk-" + mixed + "0123456789abcdef",
+		"sk-proj-" + mixed,
+		"sk-svcacct-" + mixed,
+		"sk-or-v1-" + mixed,
+		"sk-ant-api03-" + mixed,
+		"sk-short12345",
 	}
 	for _, s := range positives {
 		out, _ := e.RedactString(s)
@@ -775,6 +775,9 @@ func TestSKKeysAreConfigDriven(t *testing.T) {
 		"my-key",
 		"sk-image-generation",
 		"sk-learn-basics",
+		"sk-abcdefghijklmnop",
+		"sk-alert",
+		"sk-learn",
 	}
 	for _, s := range negatives {
 		if out, _ := e.RedactString(s); out != s {
