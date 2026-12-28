@@ -802,9 +802,6 @@ func isIdentifierLike(tok string) bool {
 	if (hasLower || hasUpper) && !hasDigit && !hasSym {
 		return true
 	}
-	if strings.ContainsAny(tok, "_-@#%^&+=") {
-		return false
-	}
 	if isWordLike(tok) {
 		return true
 	}
