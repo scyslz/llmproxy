@@ -139,6 +139,11 @@ export default function SecuritySettings({
   const [redactionRestore, setRedactionRestore] = useState(true);
   const [redactionAllowlistText, setRedactionAllowlistText] = useState("");
   const [redactionPatterns, setRedactionPatterns] = useState<{ name: string; pattern: string; group: string }[]>([]);
+  const [redactionShowRegistered, setRedactionShowRegistered] = useState(false);
+  const [redactionTestText, setRedactionTestText] = useState("");
+  const [redactionTestResult, setRedactionTestResult] = useState<{ redacted: string; changed: boolean; rules: Record<string, number> } | null>(null);
+  const [redactionTesting, setRedactionTesting] = useState(false);
+  const [redactionTestError, setRedactionTestError] = useState<string | null>(null);
   const [redactionSaving, setRedactionSaving] = useState(false);
   const [redactionStats, setRedactionStats] = useState<Record<string, number>>({});
   const [redactionHits, setRedactionHits] = useState<{ rule: string; preview: string; length: number }[]>([]);
@@ -259,6 +264,53 @@ export default function SecuritySettings({
   const parseLines = (text: string) =>
     text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0);
 
+  const buildRedactionPayload = () => ({
+    mode: redactionMode,
+    includeProviderKeys: redactionIncludeProviderKeys,
+    builtinPatterns: redactionBuiltins,
+    entropyDetection: redactionEntropy,
+    entropyMinLength: redactionEntropyMinLength,
+    entropyMinChars: redactionEntropyMinChars,
+    injectHint: redactionInjectHint,
+    restoreResponses: redactionRestore,
+    patterns: redactionPatterns
+      .map((p) => ({
+        name: p.name.trim(),
+        pattern: p.pattern.trim(),
+        group: p.group.trim() === "" ? 0 : Math.max(0, Math.floor(Number(p.group))),
+      }))
+      .filter((p) => p.name !== "" && p.pattern !== ""),
+  });
+
+  const handleTestRedaction = async () => {
+    if (!redactionTestText.trim()) return;
+    try {
+      setRedactionTesting(true);
+      setRedactionTestError(null);
+      const res = await apiFetch("/api/redaction/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: redactionTestText,
+          redaction: buildRedactionPayload(),
+          allowlist: parseLines(redactionAllowlistText),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Test failed");
+      setRedactionTestResult({
+        redacted: data.redacted || "",
+        changed: data.changed === true,
+        rules: data.rules || {},
+      });
+    } catch (err: any) {
+      setRedactionTestError(err.message || "Test failed");
+      setRedactionTestResult(null);
+    } finally {
+      setRedactionTesting(false);
+    }
+  };
+
   const handleSaveRedaction = async () => {
     try {
       setRedactionSaving(true);
@@ -270,23 +322,7 @@ export default function SecuritySettings({
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          redaction: {
-            mode: redactionMode,
-            includeProviderKeys: redactionIncludeProviderKeys,
-            builtinPatterns: redactionBuiltins,
-            entropyDetection: redactionEntropy,
-            entropyMinLength: redactionEntropyMinLength,
-            entropyMinChars: redactionEntropyMinChars,
-            injectHint: redactionInjectHint,
-            restoreResponses: redactionRestore,
-            patterns: redactionPatterns
-              .map((p) => ({
-                name: p.name.trim(),
-                pattern: p.pattern.trim(),
-                group: p.group.trim() === "" ? 0 : Math.max(0, Math.floor(Number(p.group))),
-              }))
-              .filter((p) => p.name !== "" && p.pattern !== ""),
-          },
+          redaction: buildRedactionPayload(),
           secretValues: values,
           redactionAllowlist: parseLines(redactionAllowlistText),
         }),
@@ -807,91 +843,6 @@ export default function SecuritySettings({
               </p>
             </div>
 
-            {/* Registered secrets */}
-            <div className="space-y-2 pt-1 border-t border-neutral-100">
-              <div className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold text-neutral-800">Registered secrets</div>
-                  <div className="text-[11px] text-neutral-500">Tell the gateway this value / environment variable is a secret. The model only sees the name.</div>
-                </div>
-              </div>
-
-              {redactionValues.length === 0 && (
-                <div className="rounded-xl border border-dashed border-neutral-200 bg-neutral-50 px-3 py-3 text-[11px] text-neutral-500 text-center">
-                  No secrets registered yet. Example: name <code className="font-mono text-neutral-700">GITHUB_TOKEN</code>, env var <code className="font-mono text-neutral-700">GITHUB_TOKEN</code>.
-                </div>
-              )}
-
-              {redactionValues.map((v, idx) => (
-                <div key={idx} className="rounded-xl border border-neutral-200 bg-neutral-50/60 p-2.5 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-semibold text-neutral-600">Secret #{idx + 1}</span>
-                    <button
-                      type="button"
-                      onClick={() => setRedactionValues(redactionValues.filter((_, i) => i !== idx))}
-                      className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2 py-1 text-[11px] font-semibold text-neutral-500 hover:text-red-600 hover:border-red-200 cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                      Remove
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 gap-2">
-                    <label className="block text-[11px] text-neutral-500">
-                      Name (shown to the model, not the value)
-                      <input
-                        placeholder="e.g. GITHUB_TOKEN"
-                        value={v.name}
-                        onChange={(e) => {
-                          const next = [...redactionValues];
-                          next[idx] = { ...next[idx], name: e.target.value };
-                          setRedactionValues(next);
-                        }}
-                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
-                      />
-                    </label>
-                    <label className="block text-[11px] text-neutral-500">
-                      Value (write it here, or use an env var below)
-                      <input
-                        type="password"
-                        placeholder="literal value (not shown again)"
-                        value={v.value}
-                        onChange={(e) => {
-                          const next = [...redactionValues];
-                          next[idx] = { ...next[idx], value: e.target.value };
-                          setRedactionValues(next);
-                        }}
-                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
-                      />
-                    </label>
-                    <label className="block text-[11px] text-neutral-500">
-                      Or: environment variable (recommended, no plaintext in config.json)
-                      <input
-                        placeholder="e.g. GITHUB_TOKEN"
-                        value={v.env}
-                        onChange={(e) => {
-                          const next = [...redactionValues];
-                          next[idx] = { ...next[idx], env: e.target.value };
-                          setRedactionValues(next);
-                        }}
-                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
-                      />
-                    </label>
-                  </div>
-                </div>
-              ))}
-
-              <button
-                type="button"
-                onClick={() => setRedactionValues([...redactionValues, { name: "", value: "", env: "" }])}
-                className="w-full h-9 rounded-xl border border-dashed border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:border-neutral-400 hover:bg-neutral-50 cursor-pointer"
-              >
-                ＋ Add secret
-              </button>
-              <p className="text-[11px] text-neutral-500 leading-relaxed">
-                Leave the value blank to keep a stored one; use Remove to delete the row.
-              </p>
-            </div>
-
             {/* Custom regex patterns */}
             <div className="space-y-2 pt-1 border-t border-neutral-100">
               <div className="min-w-0">
@@ -972,7 +923,148 @@ export default function SecuritySettings({
               >
                 ＋ Add pattern
               </button>
+              <div className="space-y-1.5 pt-2 border-t border-neutral-100">
+                <label className="text-xs font-semibold text-neutral-800">Allowlist (never redact)</label>
+                <p className="text-[11px] text-neutral-500 leading-relaxed">One per line: literal substring or regex (e.g. sk-image-generation or ^sk-[a-z-]+$).</p>
+                <textarea
+                  value={redactionAllowlistText}
+                  onChange={(e) => setRedactionAllowlistText(e.target.value)}
+                  rows={2}
+                  placeholder="e.g. ^sk-[a-z-]+$"
+                  className="w-full bg-white border border-neutral-250 rounded-xl px-3 py-2 text-[11px] font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                />
+              </div>
+
+              <div className="space-y-1.5 pt-2 border-t border-neutral-100">
+                <label className="text-xs font-semibold text-neutral-800">Test</label>
+                <p className="text-[11px] text-neutral-500 leading-relaxed">Paste sample text to preview what would be redacted with the current (unsaved) settings. Saved config is not changed.</p>
+                <textarea
+                  value={redactionTestText}
+                  onChange={(e) => setRedactionTestText(e.target.value)}
+                  rows={2}
+                  placeholder="e.g. 你好啊 abcggf234mjjj / sk-image-generation"
+                  className="w-full bg-white border border-neutral-250 rounded-xl px-3 py-2 text-[11px] font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                />
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-neutral-500">{redactionTestError ? <span className="text-red-600">{redactionTestError}</span> : "Runs against the settings above, not the last save."}</span>
+                  <button
+                    type="button"
+                    disabled={redactionTesting || !redactionTestText.trim()}
+                    onClick={handleTestRedaction}
+                    className="inline-flex items-center space-x-1.5 rounded-xl border border-neutral-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-neutral-700 hover:border-neutral-400 hover:bg-neutral-50 disabled:opacity-40 cursor-pointer"
+                  >
+                    <span>{redactionTesting ? "Testing…" : "Run test"}</span>
+                  </button>
+                </div>
+                {redactionTestResult && (
+                  <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-2.5 space-y-1.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Result</div>
+                    <pre className="whitespace-pre-wrap break-all rounded-lg bg-white border border-neutral-200 px-2.5 py-2 text-[11px] font-mono text-neutral-800">{redactionTestResult.redacted}</pre>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {redactionTestResult.changed ? (
+                        Object.entries(redactionTestResult.rules).map(([rule, n]) => (
+                          <span key={rule} className="rounded-full bg-white border border-neutral-200 px-2 py-0.5 font-mono text-[10px] text-neutral-600">{rule}: {n}</span>
+                        ))
+                      ) : (
+                        <span className="text-[11px] text-neutral-500">No matches — text would pass through unchanged.</span>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
+
+            {/* Registered secrets (advanced, collapsed by default) */}
+            <details
+              className="pt-1 border-t border-neutral-100"
+              open={redactionShowRegistered}
+              onToggle={(e) => setRedactionShowRegistered((e.currentTarget as HTMLDetailsElement).open)}
+            >
+              <summary className="cursor-pointer select-none flex items-center justify-between gap-2 list-none">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-neutral-800">Registered secrets <span className="ml-1 text-[10px] font-normal text-neutral-400">(advanced)</span></div>
+                  <div className="text-[11px] text-neutral-500">Exact-match secrets (short passwords, env vars). The model sees only the name{redactionValues.length > 0 ? ` · ${redactionValues.length} configured` : ""}.</div>
+                </div>
+                <span className="shrink-0 text-[10px] font-semibold text-neutral-500">{redactionShowRegistered ? "Hide" : "Show"}</span>
+              </summary>
+
+              <div className="space-y-2 pt-3">
+              {redactionValues.length === 0 && (
+                <div className="rounded-xl border border-dashed border-neutral-200 bg-neutral-50 px-3 py-3 text-[11px] text-neutral-500 text-center">
+                  No secrets registered yet. Example: name <code className="font-mono text-neutral-700">GITHUB_TOKEN</code>, env var <code className="font-mono text-neutral-700">GITHUB_TOKEN</code>.
+                </div>
+              )}
+
+              {redactionValues.map((v, idx) => (
+                <div key={idx} className="rounded-xl border border-neutral-200 bg-neutral-50/60 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-neutral-600">Secret #{idx + 1}</span>
+                    <button
+                      type="button"
+                      onClick={() => setRedactionValues(redactionValues.filter((_, i) => i !== idx))}
+                      className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2 py-1 text-[11px] font-semibold text-neutral-500 hover:text-red-600 hover:border-red-200 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    <label className="block text-[11px] text-neutral-500">
+                      Name (shown to the model, not the value)
+                      <input
+                        placeholder="e.g. GITHUB_TOKEN"
+                        value={v.name}
+                        onChange={(e) => {
+                          const next = [...redactionValues];
+                          next[idx] = { ...next[idx], name: e.target.value };
+                          setRedactionValues(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-neutral-500">
+                      Value (write it here, or use an env var below)
+                      <input
+                        type="password"
+                        placeholder="literal value (not shown again)"
+                        value={v.value}
+                        onChange={(e) => {
+                          const next = [...redactionValues];
+                          next[idx] = { ...next[idx], value: e.target.value };
+                          setRedactionValues(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-neutral-500">
+                      Or: environment variable (recommended, no plaintext in config.json)
+                      <input
+                        placeholder="e.g. GITHUB_TOKEN"
+                        value={v.env}
+                        onChange={(e) => {
+                          const next = [...redactionValues];
+                          next[idx] = { ...next[idx], env: e.target.value };
+                          setRedactionValues(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+
+              <button
+                type="button"
+                onClick={() => setRedactionValues([...redactionValues, { name: "", value: "", env: "" }])}
+                className="w-full h-9 rounded-xl border border-dashed border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:border-neutral-400 hover:bg-neutral-50 cursor-pointer"
+              >
+                ＋ Add secret
+              </button>
+              <p className="text-[11px] text-neutral-500 leading-relaxed">
+                Leave the value blank to keep a stored one; use Remove to delete the row.
+              </p>
+              </div>
+            </details>
 
             {/* Toggles */}
             <div className="space-y-1 pt-1 border-t border-neutral-100">
@@ -1040,19 +1132,6 @@ export default function SecuritySettings({
                   </label>
                 </div>
               )}
-            </div>
-
-            {/* Allowlist */}
-            <div className="space-y-1.5 pt-1 border-t border-neutral-100">
-              <label className="text-xs font-semibold text-neutral-800">Allowlist (never redact)</label>
-              <p className="text-[11px] text-neutral-500 leading-relaxed">One per line: literal substring or regex (e.g. example tokens, placeholder keys in docs).</p>
-              <textarea
-                value={redactionAllowlistText}
-                onChange={(e) => setRedactionAllowlistText(e.target.value)}
-                rows={2}
-                placeholder="e.g. ghp_example_token_for_docs"
-                className="w-full bg-white border border-neutral-250 rounded-xl px-3 py-2 text-[11px] font-mono text-neutral-800 outline-none focus:border-neutral-400"
-              />
             </div>
 
             {/* Save + stats */}

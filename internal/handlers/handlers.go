@@ -16,6 +16,7 @@ import (
 	"llmproxy/internal/logging"
 	"llmproxy/internal/logstore"
 	"llmproxy/internal/proxy"
+	"llmproxy/internal/redact"
 )
 
 // Manager 持有管理 API 所需的所有依赖。
@@ -391,23 +392,7 @@ func (m *Manager) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				c.Redaction.RestoreResponses = &v
 			}
 			if rp.Patterns != nil {
-				patterns := make([]domain.RedactionPattern, 0, len(*rp.Patterns))
-				for _, p := range *rp.Patterns {
-					name := strings.TrimSpace(p.Name)
-					pat := strings.TrimSpace(p.Pattern)
-					if name == "" || pat == "" {
-						continue
-					}
-					if _, err := regexp.Compile(pat); err != nil {
-						continue
-					}
-					group := p.Group
-					if group < 0 {
-						group = 0
-					}
-					patterns = append(patterns, domain.RedactionPattern{Name: name, Pattern: pat, Group: group})
-				}
-				c.Redaction.Patterns = patterns
+				c.Redaction.Patterns = filterPatterns(*rp.Patterns)
 			}
 		}
 	}); err != nil {
@@ -449,6 +434,112 @@ func (m *Manager) HandleRedactionStatus(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, 200, out)
+}
+
+// redactionTestRequest is the body of POST /api/redaction/test.
+type redactionTestRequest struct {
+	Text      string                     `json:"text"`
+	Redaction *redactionPatch            `json:"redaction"`
+	Patterns  *[]domain.RedactionPattern `json:"patterns"`
+	Allowlist []string                   `json:"allowlist"`
+}
+
+// HandleRedactionTest runs a candidate redaction config over sample text and
+// returns the rewritten text plus per-rule hit counts, without saving config.
+func (m *Manager) HandleRedactionTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	var body redactionTestRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "Invalid request body"})
+		return
+	}
+	cfg := m.Cfg.Get()
+	red := cfg.Redaction
+	// Overlay the candidate (unsaved) patch onto the live config so the test
+	// reflects what the user is about to save.
+	if rp := body.Redaction; rp != nil {
+		if rp.Mode != nil {
+			mode := strings.ToLower(strings.TrimSpace(*rp.Mode))
+			if mode == "off" || mode == "shadow" || mode == "enforce" {
+				red.Mode = mode
+			}
+		}
+		if rp.IncludeProviderKeys != nil {
+			red.IncludeProviderKeys = *rp.IncludeProviderKeys
+		}
+		if rp.BuiltinPatterns != nil {
+			v := *rp.BuiltinPatterns
+			red.BuiltinPatterns = &v
+		}
+		if rp.EntropyDetection != nil {
+			v := *rp.EntropyDetection
+			red.EntropyDetection = &v
+		}
+		if rp.EntropyMinLength != nil && *rp.EntropyMinLength >= 8 {
+			red.EntropyMinLength = *rp.EntropyMinLength
+		}
+		if rp.EntropyMinChars != nil && *rp.EntropyMinChars >= 2 {
+			red.EntropyMinChars = *rp.EntropyMinChars
+		}
+		if rp.InjectHint != nil {
+			v := *rp.InjectHint
+			red.InjectHint = &v
+		}
+		if rp.RestoreResponses != nil {
+			v := *rp.RestoreResponses
+			red.RestoreResponses = &v
+		}
+		if rp.Patterns != nil {
+			red.Patterns = filterPatterns(*rp.Patterns)
+		}
+	}
+	if body.Patterns != nil {
+		red.Patterns = filterPatterns(*body.Patterns)
+	}
+	if body.Allowlist != nil {
+		red.Allowlist = body.Allowlist
+	}
+	// A test always evaluates the enforcement result regardless of the saved
+	// mode (off/shadow would not rewrite).
+	red.Mode = "enforce"
+	result := redact.TestText(red, providerKeysForTest(cfg), body.Text)
+	writeJSON(w, 200, result)
+}
+
+func filterPatterns(in []domain.RedactionPattern) []domain.RedactionPattern {
+	out := make([]domain.RedactionPattern, 0, len(in))
+	for _, p := range in {
+		name := strings.TrimSpace(p.Name)
+		pat := strings.TrimSpace(p.Pattern)
+		if name == "" || pat == "" {
+			continue
+		}
+		if _, err := regexp.Compile(pat); err != nil {
+			continue
+		}
+		group := p.Group
+		if group < 0 {
+			group = 0
+		}
+		out = append(out, domain.RedactionPattern{Name: name, Pattern: pat, Group: group})
+	}
+	return out
+}
+
+// providerKeysForTest mirrors the direct key map used by the proxy when
+// IncludeProviderKeys is on. TestText only runs on the request body so this is
+// a lightweight helper (no proxy dependency needed).
+func providerKeysForTest(cfg *domain.Config) map[string]string {
+	out := map[string]string{}
+	for _, p := range cfg.Providers {
+		if p.APIKey != "" {
+			out[p.ID] = p.APIKey
+		}
+	}
+	return out
 }
 
 // --- Keys ---

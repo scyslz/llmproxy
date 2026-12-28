@@ -503,6 +503,30 @@ func (e *Engine) allowed(value string) bool {
 	return false
 }
 
+// TestResult is the preview of what redaction would do to a sample text with
+// a candidate configuration (used by the dashboard "test" box).
+type TestResult struct {
+	Redacted string         `json:"redacted"`
+	Changed  bool           `json:"changed"`
+	Rules    map[string]int `json:"rules"`
+}
+
+// TestText runs redaction on s without touching the live engine's vault or
+// stats. It builds a throwaway Engine from cfg and the current provider keys.
+func TestText(cfg domain.Redaction, providerKeys map[string]string, s string) TestResult {
+	testCfg := cfg
+	if testCfg.Mode == "" || testCfg.Mode == "off" {
+		testCfg.Mode = "enforce"
+	}
+	e := New(testCfg, providerKeys)
+	out, _ := e.RedactString(s)
+	rules := map[string]int{}
+	for _, h := range e.Hits() {
+		rules[h.Rule]++
+	}
+	return TestResult{Redacted: out, Changed: out != s, Rules: rules}
+}
+
 // RedactString replaces every detected secret in s with a stable placeholder.
 // The returned map (non-nil only when changed) holds placeholders introduced
 // by the redaction so they can be restored on the response path.

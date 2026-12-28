@@ -515,3 +515,35 @@ func TestHandleUpdateSettingsEntropy(t *testing.T) {
 		t.Fatalf("invalid thresholds were stored: %+v", r)
 	}
 }
+
+func TestHandleRedactionTestPreview(t *testing.T) {
+	m := newTestManager(t)
+	m.Cfg.Update(func(c *domain.Config) {
+		c.Redaction.Mode = "enforce"
+		tr := true
+		c.Redaction.BuiltinPatterns = &tr
+	})
+	body := `{"text":"你好啊 abcggf234mjjj","redaction":{"patterns":[{"name":"cjk","pattern":"\\p{Han}[ \\t]*([A-Za-z0-9_]{4,})","group":1}]}}`
+	w := postJSON(m, "/api/redaction/test", body, m.HandleRedactionTest)
+	if w.Code != 200 {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Redacted string         `json:"redacted"`
+		Changed  bool           `json:"changed"`
+		Rules    map[string]int `json:"rules"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !out.Changed || out.Redacted == "你好啊 abcggf234mjjj" {
+		t.Fatalf("expected preview redaction, got %+v", out)
+	}
+	if out.Rules["cjk"] == 0 {
+		t.Fatalf("expected cjk rule hit, got %+v", out.Rules)
+	}
+	// Unsaved preview must not mutate live config.
+	if len(m.Cfg.Get().Redaction.Patterns) != 0 {
+		t.Fatalf("test mutated live config: %+v", m.Cfg.Get().Redaction.Patterns)
+	}
+}

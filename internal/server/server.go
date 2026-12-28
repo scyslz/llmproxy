@@ -110,6 +110,7 @@ func Run(cfg *config.Manager, sysStore *logstore.SystemStore, reqStore *logstore
 		}
 	})
 	mux.HandleFunc("/api/redaction/status", hand.HandleRedactionStatus)
+	mux.HandleFunc("/api/redaction/test", hand.HandleRedactionTest)
 
 	// --- Keys ---
 	mux.HandleFunc("/api/keys", func(w http.ResponseWriter, r *http.Request) {
