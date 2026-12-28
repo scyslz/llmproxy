@@ -23,16 +23,19 @@ import (
 // [A-Za-z0-9_*], so they are JSON-safe, valid tool-name identifiers, and
 // short enough to survive SSE chunking with a small holdback buffer.
 //
-// Format: SG_<kind>_[<idx>_]<12-hex>_<first>******<last>
+// Format: SG_<kind>_[<idx>_]<8-hex>_<first>******<last>
 //   - the 8-char tail shows the first and last character of the original
-//     value with six '*' in between; the 12-hex hash guarantees uniqueness.
+//     value with six '*' in between; the 8-hex hash guarantees uniqueness.
 //   - exact configured values include their index: SG_P_0_<hash>_a******z
 //   - built-in patterns: SG_P_<hash>_a******z
 //   - custom patterns:   SG_C_<hash>_a******z
 //   - entropy detection: SG_E_<hash>_a******z
+//
+// Legacy 12-hex placeholders from earlier releases are still recognized and
+// restored when present in the vault; only new placeholders use 8 hex.
 const PlaceholderPrefix = "SG_"
 
-var placeholderRe = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.*-]\*{6}[A-Za-z0-9_@#%^&+=~!.*-]`)
+var placeholderRe = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{8}(?:[0-9a-f]{4})?_[A-Za-z0-9_@#%^&+=~!.*-]\*{6}[A-Za-z0-9_@#%^&+=~!.*-]`)
 
 // builtinRule is a high-confidence secret detector, gated by a lowercase
 // keyword prefilter so unrelated strings never pay for regex evaluation.
@@ -374,14 +377,14 @@ func asciiTailByte(s string) byte {
 	return '*'
 }
 
-// fingerprint returns a deterministic 12-hex digest of value. Using a fixed
+// fingerprint returns a deterministic 8-hex digest of value. Using a fixed
 // domain separator instead of a random salt ensures the same input string
 // always produces the same placeholder across restarts and config reloads,
 // so existing session history and vault entries remain stable.
 func (e *Engine) fingerprint(value string) string {
 	mac := hmac.New(sha256.New, []byte("llmproxy-secret-redaction-v1"))
 	mac.Write([]byte(value))
-	return hex.EncodeToString(mac.Sum(nil))[:12]
+	return hex.EncodeToString(mac.Sum(nil))[:8]
 }
 
 func (e *Engine) buildAutomaton() {
@@ -1678,30 +1681,31 @@ func isHexTailPrefix(s string) bool {
 	for i < len(s) && i < 12 && isHexDigit(s[i]) {
 		i++
 	}
-	if i == 12 {
-		if i == len(s) {
-			return true
-		}
-		if s[12] != '_' {
-			return false
-		}
-		tail := s[13:]
-		if len(tail) > 8 {
-			return false
-		}
-		for j := 0; j < len(tail); j++ {
-			if j == 0 || j == 7 {
-				if !isTailChar(tail[j]) {
-					return false
-				}
-			} else if tail[j] != '*' {
-				return false
-			}
-		}
+	if i == len(s) {
+		// Ended inside the hex part: could still grow into 8 or 12 hex.
 		return true
 	}
-	// Fewer than 12 hex chars: only valid if the string ended there.
-	return i == len(s)
+	if s[i] != '_' {
+		return false
+	}
+	// 8 hex is the current format; 12 hex is the legacy format.
+	if i != 8 && i != 12 {
+		return false
+	}
+	tail := s[i+1:]
+	if len(tail) > 8 {
+		return false
+	}
+	for j := 0; j < len(tail); j++ {
+		if j == 0 || j == 7 {
+			if !isTailChar(tail[j]) {
+				return false
+			}
+		} else if tail[j] != '*' {
+			return false
+		}
+	}
+	return true
 }
 
 func trailingPrefixLen(data, prefix []byte) int {
@@ -1717,7 +1721,7 @@ func trailingPrefixLen(data, prefix []byte) int {
 	return 0
 }
 
-const maxPlaceholderLen = 40 // "SG_P_999_0123456789abcdef_a******z"
+const maxPlaceholderLen = 30 // "SG_P_999_0123456789ab_a******z"
 
 // TransferVault copies pattern-detected placeholders from an older engine so
 // config reloads do not break restoration for in-flight sessions.

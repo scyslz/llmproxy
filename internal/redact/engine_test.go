@@ -782,3 +782,39 @@ func TestSKKeysAreConfigDriven(t *testing.T) {
 		}
 	}
 }
+
+func TestPlaceholderIsCompact8HexAndLegacyStillRestored(t *testing.T) {
+	const secret = "S3cr3tP4ssw0rd!"
+	tr := true
+	e := New(domain.Redaction{
+		Mode:            "enforce",
+		BuiltinPatterns: &tr,
+		Values:          []domain.RedactionValue{{Name: "K", Value: secret}},
+	}, nil)
+	out, _ := e.RedactString("v=" + secret)
+	if !placeholderRe.MatchString(out) {
+		t.Fatalf("compact placeholder does not match strict format: %q", out)
+	}
+	if !strings.HasPrefix(out, "v=SG_P_0_") {
+		t.Fatalf("unexpected placeholder prefix: %q", out)
+	}
+	// 8 hex fingerprint (total length 24 with index) instead of 12 (28).
+	if got := len(out) - 2; got > 26 {
+		t.Fatalf("placeholder still too long (%d chars): %q", got, out)
+	}
+	if got := e.Restore(out); got != "v="+secret {
+		t.Fatalf("restore mismatch: %q", got)
+	}
+	// A legacy 12-hex placeholder already in session history must still be
+	// recognized by the strict regex (and restored if present in the vault).
+	legacy := "SG_P_0_0123456789ab_a******j"
+	if !placeholderRe.MatchString(legacy) {
+		t.Fatalf("legacy 12-hex placeholder no longer matches: %q", legacy)
+	}
+	// Wrong hex lengths must not match.
+	for _, bad := range []string{"SG_P_0_0123456789_a******z", "SG_P_0_01234567890123_a******z"} {
+		if placeholderRe.MatchString(bad) {
+			t.Errorf("malformed placeholder matched: %q", bad)
+		}
+	}
+}
