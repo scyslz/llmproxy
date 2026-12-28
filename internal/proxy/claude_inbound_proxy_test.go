@@ -39,6 +39,7 @@ func newInboundTestApp(t *testing.T, cfg *domain.Config) *App {
 	return &App{
 		Cfg: cm, Breaker: circuit.NewBreaker(), Client: NewClient(),
 		Logger: logging.New(cm, sysStore), ReqLog: reqStore, Health: lazyhealth.New(),
+		Redact: newRedactionHolder(cm),
 	}
 }
 

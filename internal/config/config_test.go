@@ -230,3 +230,107 @@ func TestNewFallsBackToDefaultsOnUnusableConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactionConfigLoadsAndNormalizes(t *testing.T) {
+	dir := writeConfig(t, `{
+		"listen": ":3000",
+		"redaction": {
+			"mode": "enforce",
+			"values": [{"name":"GH","env":"GH_TOKEN"},{"name":"LIT","value":"ghp_literal"}],
+			"includeProviderKeys": true,
+			"builtinPatterns": false,
+			"patterns": [{"name":"custom","pattern":"XYZ-[0-9]+"}],
+			"allowlist": ["example"],
+			"injectHint": false,
+			"restoreResponses": false
+		}
+	}`)
+	m, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	r := m.Get().Redaction
+	if r.Mode != "enforce" || !r.IncludeProviderKeys {
+		t.Fatalf("mode/includeProviderKeys wrong: %+v", r)
+	}
+	if r.BuiltinPatterns == nil || *r.BuiltinPatterns || r.InjectHint == nil || *r.InjectHint {
+		t.Fatalf("bool flags not preserved: %+v", r)
+	}
+	if r.RestoreResponses == nil || *r.RestoreResponses {
+		t.Fatalf("restoreResponses not preserved: %+v", r)
+	}
+	if len(r.Values) != 2 || r.Values[0].Env != "GH_TOKEN" || r.Values[1].Value != "ghp_literal" {
+		t.Fatalf("values wrong: %+v", r.Values)
+	}
+	if len(r.Patterns) != 1 || r.Patterns[0].Pattern != "XYZ-[0-9]+" {
+		t.Fatalf("patterns wrong: %+v", r.Patterns)
+	}
+	if len(r.Allowlist) != 1 || r.Allowlist[0] != "example" {
+		t.Fatalf("allowlist wrong: %+v", r.Allowlist)
+	}
+}
+
+func TestRedactionConfigDefaultsWhenAbsent(t *testing.T) {
+	dir := writeConfig(t, `{"listen":":3000"}`)
+	m, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	r := m.Get().Redaction
+	if r.Mode != "off" {
+		t.Fatalf("default mode = %q, want off", r.Mode)
+	}
+	if r.BuiltinPatterns == nil || !*r.BuiltinPatterns || r.InjectHint == nil || !*r.InjectHint || r.RestoreResponses == nil || !*r.RestoreResponses {
+		t.Fatalf("defaults wrong: %+v", r)
+	}
+}
+
+func TestRedactionConfigRejectsInvalid(t *testing.T) {
+	cases := map[string]string{
+		"bad mode":          `{"listen":":3000","redaction":{"mode":"loud"}}`,
+		"empty value":       `{"listen":":3000","redaction":{"mode":"enforce","values":[{"name":"X"}]}}`,
+		"bad regex pattern": `{"listen":":3000","redaction":{"mode":"enforce","patterns":[{"name":"x","pattern":"("}]}}`,
+	}
+	for name, body := range cases {
+		dir := writeConfig(t, body)
+		m, err := New(dir)
+		if err != nil {
+			t.Fatalf("%s: New returned hard error: %v", name, err)
+		}
+		// Invalid files are quarantined and defaults loaded.
+		if m.LoadWarning() == "" {
+			t.Fatalf("%s: expected load warning, got none (config accepted)", name)
+		}
+		if m.Get().Redaction.Mode != "off" {
+			t.Fatalf("%s: fallback mode = %q, want off", name, m.Get().Redaction.Mode)
+		}
+	}
+}
+
+func TestRedactionEntropyConfig(t *testing.T) {
+	dir := writeConfig(t, `{
+		"listen": ":3000",
+		"redaction": {"mode":"shadow","entropyDetection":true,"entropyMinLength":16,"entropyMinChars":5}
+	}`)
+	m, err := New(dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	r := m.Get().Redaction
+	if r.EntropyDetection == nil || !*r.EntropyDetection || r.EntropyLength() != 16 || r.EntropyChars() != 5 {
+		t.Fatalf("entropy config not loaded: %+v", r)
+	}
+	// Defaults when omitted.
+	dir2 := writeConfig(t, `{"listen":":3000"}`)
+	m2, _ := New(dir2)
+	r2 := m2.Get().Redaction
+	if r2.EntropyDetection == nil || *r2.EntropyDetection || r2.EntropyLength() != 12 || r2.EntropyChars() != 4 {
+		t.Fatalf("entropy defaults wrong: %+v", r2)
+	}
+	// Too-small thresholds are rejected at validation and fall back to defaults.
+	dir3 := writeConfig(t, `{"listen":":3000","redaction":{"entropyMinLength":4}}`)
+	m3, _ := New(dir3)
+	if m3.LoadWarning() == "" {
+		t.Fatal("expected invalid entropyMinLength to be rejected")
+	}
+}

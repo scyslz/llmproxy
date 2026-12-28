@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -368,5 +369,123 @@ func TestHandleUpdateProviderClearsProbedProtocols(t *testing.T) {
 		if model.Protocol != "" {
 			t.Fatalf("probed protocol was not cleared on save: %+v", model)
 		}
+	}
+}
+
+func TestHandleUpdateSettingsRedactionNestedAndLegacy(t *testing.T) {
+	m := newTestManager(t)
+
+	// Legacy flat keys.
+	w := putJSON(m, "/api/settings", `{"redactionMode":"shadow","secretValues":[{"name":"GH","value":"ghp_abc"},{"name":"EMPTY"}],"redactionAllowlist":["example"]}`, m.HandleUpdateSettings)
+	if w.Code != 200 {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	cfg := m.Cfg.Get()
+	if cfg.Redaction.Mode != "shadow" {
+		t.Fatalf("mode = %q", cfg.Redaction.Mode)
+	}
+	if len(cfg.Redaction.Values) != 1 || cfg.Redaction.Values[0].Name != "GH" || cfg.Redaction.Values[0].Value != "ghp_abc" {
+		t.Fatalf("values = %+v", cfg.Redaction.Values)
+	}
+	if len(cfg.Redaction.Allowlist) != 1 {
+		t.Fatalf("allowlist = %+v", cfg.Redaction.Allowlist)
+	}
+
+	// Settings API must never return literal secret values.
+	var settings map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &settings)
+	raw, _ := json.Marshal(settings)
+	if strings.Contains(string(raw), "ghp_abc") {
+		t.Fatalf("settings response leaked secret value: %s", raw)
+	}
+	red, _ := settings["redaction"].(map[string]any)
+	if red == nil || red["mode"] != "shadow" {
+		t.Fatalf("redaction block missing: %v", settings)
+	}
+
+	// Nested redaction object toggles booleans and patterns.
+	w2 := putJSON(m, "/api/settings", `{"redaction":{"mode":"enforce","includeProviderKeys":true,"builtinPatterns":false,"injectHint":false,"restoreResponses":false,"patterns":[{"name":"good","pattern":"XYZ-[0-9]+"},{"name":"bad","pattern":"("}]}}`, m.HandleUpdateSettings)
+	if w2.Code != 200 {
+		t.Fatalf("status = %d body=%s", w2.Code, w2.Body.String())
+	}
+	cfg = m.Cfg.Get()
+	r := cfg.Redaction
+	if r.Mode != "enforce" || !r.IncludeProviderKeys || r.BuiltinPatterns == nil || *r.BuiltinPatterns || r.InjectHint == nil || *r.InjectHint || r.RestoreResponses == nil || *r.RestoreResponses {
+		t.Fatalf("nested toggles wrong: %+v", r)
+	}
+	if len(r.Patterns) != 1 || r.Patterns[0].Name != "good" {
+		t.Fatalf("invalid pattern was not filtered: %+v", r.Patterns)
+	}
+}
+
+func TestRedactionSettingsNeverSerializePlaintext(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.Cfg.Update(func(c *domain.Config) {
+		c.Redaction.Mode = "enforce"
+		c.Redaction.Values = []domain.RedactionValue{{Name: "GH", Value: "ghp_supersecret"}, {Name: "OPENAI", Env: "OPENAI_API_KEY"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w, req := doGet(m, "/api/settings")
+	m.HandleGetSettings(w, req)
+	if strings.Contains(w.Body.String(), "ghp_supersecret") {
+		t.Fatalf("GET /api/settings leaked secret: %s", w.Body.String())
+	}
+	var settings domain.Settings
+	if err := json.Unmarshal(w.Body.Bytes(), &settings); err != nil {
+		t.Fatal(err)
+	}
+	if settings.Redaction.Mode != "enforce" || len(settings.Redaction.Values) != 2 {
+		t.Fatalf("settings redaction wrong: %+v", settings.Redaction)
+	}
+	if settings.Redaction.Values[0].Value != "" || settings.Redaction.Values[1].Env != "OPENAI_API_KEY" {
+		t.Fatalf("values should carry names/env only: %+v", settings.Redaction.Values)
+	}
+}
+
+func TestHandleUpdateSettingsKeepsStoredSecretWhenBlank(t *testing.T) {
+	m := newTestManager(t)
+	if err := m.Cfg.Update(func(c *domain.Config) {
+		c.Redaction.Values = []domain.RedactionValue{{Name: "GH", Value: "ghp_keepme"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the dashboard re-saving the masked row without a new value.
+	w := putJSON(m, "/api/settings", `{"secretValues":[{"name":"GH"}]}`, m.HandleUpdateSettings)
+	if w.Code != 200 {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	cfg := m.Cfg.Get()
+	if len(cfg.Redaction.Values) != 1 || cfg.Redaction.Values[0].Value != "ghp_keepme" {
+		t.Fatalf("stored secret was erased: %+v", cfg.Redaction.Values)
+	}
+	// Explicitly replacing the value works.
+	w2 := putJSON(m, "/api/settings", `{"secretValues":[{"name":"GH","value":"ghp_new"}]}`, m.HandleUpdateSettings)
+	if w2.Code != 200 {
+		t.Fatalf("status = %d", w2.Code)
+	}
+	if got := m.Cfg.Get().Redaction.Values[0].Value; got != "ghp_new" {
+		t.Fatalf("value not updated: %q", got)
+	}
+}
+
+func TestHandleUpdateSettingsEntropy(t *testing.T) {
+	m := newTestManager(t)
+	w := putJSON(m, "/api/settings", `{"redaction":{"mode":"shadow","entropyDetection":true,"entropyMinLength":18,"entropyMinChars":6}}`, m.HandleUpdateSettings)
+	if w.Code != 200 {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	r := m.Cfg.Get().Redaction
+	if r.EntropyDetection == nil || !*r.EntropyDetection || r.EntropyMinLength != 18 || r.EntropyMinChars != 6 {
+		t.Fatalf("entropy update failed: %+v", r)
+	}
+	// Out-of-range thresholds are ignored, not stored.
+	w2 := putJSON(m, "/api/settings", `{"redaction":{"entropyMinLength":2,"entropyMinChars":1}}`, m.HandleUpdateSettings)
+	if w2.Code != 200 {
+		t.Fatalf("status = %d", w2.Code)
+	}
+	r = m.Cfg.Get().Redaction
+	if r.EntropyMinLength != 18 || r.EntropyMinChars != 6 {
+		t.Fatalf("invalid thresholds were stored: %+v", r)
 	}
 }

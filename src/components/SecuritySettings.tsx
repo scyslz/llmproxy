@@ -127,6 +127,51 @@ export default function SecuritySettings({
   const [allowedIpsText, setAllowedIpsText] = useState("");
   const [ipSaving, setIpSaving] = useState(false);
 
+  // Redaction state
+  const [redactionMode, setRedactionMode] = useState<"off" | "shadow" | "enforce">("off");
+  const [redactionValues, setRedactionValues] = useState<{ name: string; value: string; env: string }[]>([]);
+  const [redactionIncludeProviderKeys, setRedactionIncludeProviderKeys] = useState(false);
+  const [redactionBuiltins, setRedactionBuiltins] = useState(true);
+  const [redactionEntropy, setRedactionEntropy] = useState(false);
+  const [redactionEntropyMinLength, setRedactionEntropyMinLength] = useState(12);
+  const [redactionEntropyMinChars, setRedactionEntropyMinChars] = useState(4);
+  const [redactionInjectHint, setRedactionInjectHint] = useState(true);
+  const [redactionRestore, setRedactionRestore] = useState(true);
+  const [redactionAllowlistText, setRedactionAllowlistText] = useState("");
+  const [redactionSaving, setRedactionSaving] = useState(false);
+  const [redactionStats, setRedactionStats] = useState<Record<string, number>>({});
+  const [redactionHits, setRedactionHits] = useState<{ rule: string; preview: string; length: number }[]>([]);
+  const [redactionLastSummary, setRedactionLastSummary] = useState("");
+
+  const applyRedactionSettings = (r: any) => {
+    if (!r) return;
+    setRedactionMode(r.mode === "shadow" || r.mode === "enforce" ? r.mode : "off");
+    setRedactionIncludeProviderKeys(r.includeProviderKeys === true);
+    setRedactionBuiltins(r.builtinPatterns !== false);
+    setRedactionEntropy(r.entropyDetection === true);
+    setRedactionEntropyMinLength(r.entropyMinLength || 12);
+    setRedactionEntropyMinChars(r.entropyMinChars || 4);
+    setRedactionInjectHint(r.injectHint !== false);
+    setRedactionRestore(r.restoreResponses !== false);
+    setRedactionValues(
+      Array.isArray(r.values)
+        ? r.values.map((v: any) => ({ name: v.name || "", value: v.value || "", env: v.env || "" }))
+        : []
+    );
+    setRedactionAllowlistText(Array.isArray(r.allowlist) ? r.allowlist.join("\n") : "");
+  };
+
+  const fetchRedactionStatus = async () => {
+    try {
+      const res = await apiFetch("/api/redaction/status");
+      if (!res.ok) return;
+      const data = await res.json();
+      setRedactionStats(data.stats || {});
+      setRedactionHits(Array.isArray(data.hits) ? data.hits : []);
+      setRedactionLastSummary(data.lastSummary || "");
+    } catch {}
+  };
+
   const fetchLogStatusAndSettings = async () => {
     try {
       const [statusRes, setRes, reqStatsRes] = await Promise.all([
@@ -146,19 +191,20 @@ export default function SecuritySettings({
         if (typeof setData.maxRequestLogs === "number" && setData.maxRequestLogs > 0) {
           setMaxRequestLogs(setData.maxRequestLogs);
         }
-         if (typeof setData.maxRequestBodyMB === "number" && setData.maxRequestBodyMB > 0) {
-           setMaxRequestBodyMB(setData.maxRequestBodyMB);
-         }
-         setAllowedIpsText(Array.isArray(setData.allowedIps) ? setData.allowedIps.join("\n") : "");
-       }
-       if (reqStatsRes && reqStatsRes.ok) {
-         const statsData = await reqStatsRes.json();
-         setRequestLogCount(statsData.count ?? null);
-       }
-     } catch {} finally {
-       setLogLoading(false);
-     }
-   };
+        if (typeof setData.maxRequestBodyMB === "number" && setData.maxRequestBodyMB > 0) {
+          setMaxRequestBodyMB(setData.maxRequestBodyMB);
+        }
+        setAllowedIpsText(Array.isArray(setData.allowedIps) ? setData.allowedIps.join("\n") : "");
+        applyRedactionSettings(setData.redaction);
+      }
+      if (reqStatsRes && reqStatsRes.ok) {
+        const statsData = await reqStatsRes.json();
+        setRequestLogCount(statsData.count ?? null);
+      }
+    } catch {} finally {
+      setLogLoading(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -186,17 +232,59 @@ export default function SecuritySettings({
             setMaxRequestBodyMB(setData.maxRequestBodyMB);
           }
           setAllowedIpsText(Array.isArray(setData.allowedIps) ? setData.allowedIps.join("\n") : "");
+          applyRedactionSettings(setData.redaction);
         }
         if (reqStatsRes && reqStatsRes.ok) {
           const statsData = await reqStatsRes.json();
           setRequestLogCount(statsData.count ?? null);
         }
+        if (!cancelled) fetchRedactionStatus();
       } catch {} finally {
         if (!cancelled) setLogLoading(false);
       }
     })();
     return () => { cancelled = true; };
   }, []);
+
+  const parseLines = (text: string) =>
+    text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.length > 0);
+
+  const handleSaveRedaction = async () => {
+    try {
+      setRedactionSaving(true);
+      setErrorMsg(null);
+      const values = redactionValues
+        .map((v) => ({ name: v.name.trim(), value: v.value.trim(), env: v.env.trim() }))
+        .filter((v) => v.value !== "" || v.env !== "");
+      const res = await apiFetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          redaction: {
+            mode: redactionMode,
+            includeProviderKeys: redactionIncludeProviderKeys,
+            builtinPatterns: redactionBuiltins,
+            entropyDetection: redactionEntropy,
+            entropyMinLength: redactionEntropyMinLength,
+            entropyMinChars: redactionEntropyMinChars,
+            injectHint: redactionInjectHint,
+            restoreResponses: redactionRestore,
+          },
+          secretValues: values,
+          redactionAllowlist: parseLines(redactionAllowlistText),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to update redaction settings");
+      applyRedactionSettings(data.redaction);
+      setSuccessMsg(`Redaction saved (mode: ${redactionMode}).`);
+      await fetchRedactionStatus();
+    } catch (err: any) {
+      setErrorMsg(err.message || "Failed to update redaction settings");
+    } finally {
+      setRedactionSaving(false);
+    }
+  };
 
   const handleToggleLogBody = async (val: boolean) => {
     try {
@@ -650,6 +738,274 @@ export default function SecuritySettings({
                 </label>
               </div>
             </div>
+          </div>
+
+          {/* Secret Redaction */}
+          <div className="bg-white border border-neutral-200 rounded-2xl p-4 sm:p-6 shadow-xs space-y-4 min-w-0">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex items-center space-x-2.5 min-w-0">
+                <ShieldCheck className="w-5 h-5 text-neutral-800 shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="font-display font-semibold text-neutral-800 text-base">Secret Redaction</h3>
+                  <p className="text-[11px] text-neutral-500">Replace secrets in requests with placeholders, then restore them in responses</p>
+                </div>
+              </div>
+              <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                redactionMode === "enforce"
+                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                  : redactionMode === "shadow"
+                  ? "bg-amber-50 text-amber-700 border border-amber-200"
+                  : "bg-neutral-100 text-neutral-500 border border-neutral-200"
+              }`}>
+                {redactionMode === "enforce" ? "Enforcing" : redactionMode === "shadow" ? "Shadow" : "Off"}
+              </span>
+            </div>
+
+            {/* Mode */}
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-neutral-800">Mode</div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {([
+                  ["off", "Off", "Pass through untouched"],
+                  ["shadow", "Shadow", "Count hits only, do not rewrite"],
+                  ["enforce", "Enforce", "Redact + restore"]
+                ] as const).map(([val, label, hint]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() => setRedactionMode(val)}
+                    className={`text-left px-3 py-2.5 rounded-xl text-xs transition-all cursor-pointer w-full ${
+                      redactionMode === val
+                        ? "bg-neutral-900 text-white shadow-xs"
+                        : "bg-white hover:bg-neutral-100 text-neutral-700 border border-neutral-200"
+                    }`}
+                  >
+                    <div className="font-semibold">{label}</div>
+                    <div className={`text-[10px] leading-snug mt-0.5 ${redactionMode === val ? "text-neutral-300" : "text-neutral-500"}`}>{hint}</div>
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] text-neutral-500 leading-relaxed">
+                Start in Shadow to review hit counts, then switch to Enforce once no false positives are seen.
+              </p>
+            </div>
+
+            {/* Registered secrets */}
+            <div className="space-y-2 pt-1 border-t border-neutral-100">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-neutral-800">Registered secrets</div>
+                  <div className="text-[11px] text-neutral-500">Tell the gateway this value / environment variable is a secret. The model only sees the name.</div>
+                </div>
+              </div>
+
+              {redactionValues.length === 0 && (
+                <div className="rounded-xl border border-dashed border-neutral-200 bg-neutral-50 px-3 py-3 text-[11px] text-neutral-500 text-center">
+                  No secrets registered yet. Example: name <code className="font-mono text-neutral-700">GITHUB_TOKEN</code>, env var <code className="font-mono text-neutral-700">GITHUB_TOKEN</code>.
+                </div>
+              )}
+
+              {redactionValues.map((v, idx) => (
+                <div key={idx} className="rounded-xl border border-neutral-200 bg-neutral-50/60 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-neutral-600">Secret #{idx + 1}</span>
+                    <button
+                      type="button"
+                      onClick={() => setRedactionValues(redactionValues.filter((_, i) => i !== idx))}
+                      className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2 py-1 text-[11px] font-semibold text-neutral-500 hover:text-red-600 hover:border-red-200 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    <label className="block text-[11px] text-neutral-500">
+                      Name (shown to the model, not the value)
+                      <input
+                        placeholder="e.g. GITHUB_TOKEN"
+                        value={v.name}
+                        onChange={(e) => {
+                          const next = [...redactionValues];
+                          next[idx] = { ...next[idx], name: e.target.value };
+                          setRedactionValues(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-neutral-500">
+                      Value (write it here, or use an env var below)
+                      <input
+                        type="password"
+                        placeholder="literal value (not shown again)"
+                        value={v.value}
+                        onChange={(e) => {
+                          const next = [...redactionValues];
+                          next[idx] = { ...next[idx], value: e.target.value };
+                          setRedactionValues(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-neutral-500">
+                      Or: environment variable (recommended, no plaintext in config.json)
+                      <input
+                        placeholder="e.g. GITHUB_TOKEN"
+                        value={v.env}
+                        onChange={(e) => {
+                          const next = [...redactionValues];
+                          next[idx] = { ...next[idx], env: e.target.value };
+                          setRedactionValues(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+
+              <button
+                type="button"
+                onClick={() => setRedactionValues([...redactionValues, { name: "", value: "", env: "" }])}
+                className="w-full h-9 rounded-xl border border-dashed border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:border-neutral-400 hover:bg-neutral-50 cursor-pointer"
+              >
+                ＋ Add secret
+              </button>
+              <p className="text-[11px] text-neutral-500 leading-relaxed">
+                Leave the value blank to keep a stored one; use Remove to delete the row.
+              </p>
+            </div>
+
+            {/* Toggles */}
+            <div className="space-y-1 pt-1 border-t border-neutral-100">
+              <div className="text-xs font-semibold text-neutral-800">Detection & Restore</div>
+              {[
+                ["Include provider API keys", "Also protect the upstream apiKey values configured on providers.", redactionIncludeProviderKeys, setRedactionIncludeProviderKeys],
+                ["Built-in detectors", "Auto-detect common key formats (GitHub / AWS / Stripe / OpenAI …) and key=value assignments such as password=...", redactionBuiltins, setRedactionBuiltins],
+                ["Tell the model which credentials exist", "Injects a system note listing credential names and their placeholders.", redactionInjectHint, setRedactionInjectHint],
+                ["Restore placeholders in responses", "Replace placeholders with real values before returning to the client.", redactionRestore, setRedactionRestore]
+              ].map(([label, hint, checked, setter]: any) => (
+                <div key={label} className="flex items-start justify-between gap-3 py-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-neutral-800">{label}</div>
+                    <div className="text-[11px] text-neutral-500 leading-relaxed">{hint}</div>
+                  </div>
+                  <label className="relative inline-flex shrink-0 items-center cursor-pointer select-none mt-0.5">
+                    <input
+                      type="checkbox"
+                      className="sr-only peer"
+                      checked={checked}
+                      onChange={(e) => setter(e.target.checked)}
+                    />
+                    <div className="w-9 h-5 bg-neutral-250 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-neutral-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-neutral-900"></div>
+                  </label>
+                </div>
+              ))}
+              <div className="flex items-start justify-between gap-3 py-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-neutral-800">Entropy detector (no keyword needed)</div>
+                  <div className="text-[11px] text-neutral-500 leading-relaxed">
+                    Replaces long random-looking tokens even without a keyword (catches typos like “密 pass”). Skips URLs, paths, UUIDs, hex digests, Base64 blobs and code identifiers. Off by default; try Shadow mode first.
+                  </div>
+                </div>
+                <label className="relative inline-flex shrink-0 items-center cursor-pointer select-none mt-0.5">
+                  <input
+                    type="checkbox"
+                    className="sr-only peer"
+                    checked={redactionEntropy}
+                    onChange={(e) => setRedactionEntropy(e.target.checked)}
+                  />
+                  <div className="w-9 h-5 bg-neutral-250 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-neutral-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-neutral-900"></div>
+                </label>
+              </div>
+              {redactionEntropy && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pb-1">
+                  <label className="text-[11px] text-neutral-500">
+                    Min length (default 12)
+                    <input
+                      type="number"
+                      min={8}
+                      value={redactionEntropyMinLength}
+                      onChange={(e) => setRedactionEntropyMinLength(Number(e.target.value) || 12)}
+                      className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 font-mono text-xs text-neutral-800 outline-none focus:border-neutral-400"
+                    />
+                  </label>
+                  <label className="text-[11px] text-neutral-500">
+                    Min distinct chars (default 4)
+                    <input
+                      type="number"
+                      min={2}
+                      value={redactionEntropyMinChars}
+                      onChange={(e) => setRedactionEntropyMinChars(Number(e.target.value) || 4)}
+                      className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 font-mono text-xs text-neutral-800 outline-none focus:border-neutral-400"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {/* Allowlist */}
+            <div className="space-y-1.5 pt-1 border-t border-neutral-100">
+              <label className="text-xs font-semibold text-neutral-800">Allowlist (never redact)</label>
+              <p className="text-[11px] text-neutral-500 leading-relaxed">One per line: literal substring or regex (e.g. example tokens, placeholder keys in docs).</p>
+              <textarea
+                value={redactionAllowlistText}
+                onChange={(e) => setRedactionAllowlistText(e.target.value)}
+                rows={2}
+                placeholder="e.g. ghp_example_token_for_docs"
+                className="w-full bg-white border border-neutral-250 rounded-xl px-3 py-2 text-[11px] font-mono text-neutral-800 outline-none focus:border-neutral-400"
+              />
+            </div>
+
+            {/* Save + stats */}
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-neutral-100">
+              <button
+                type="button"
+                onClick={fetchRedactionStatus}
+                className="text-[11px] font-semibold text-neutral-600 hover:text-neutral-900 cursor-pointer"
+              >
+                Refresh stats
+              </button>
+              <button
+                type="button"
+                disabled={redactionSaving}
+                onClick={handleSaveRedaction}
+                className="inline-flex items-center space-x-1.5 rounded-xl bg-neutral-900 px-3 py-2 text-xs font-semibold text-white hover:bg-neutral-800 disabled:opacity-40 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{redactionSaving ? "Saving…" : "Save Redaction"}</span>
+              </button>
+            </div>
+
+            {(redactionLastSummary || redactionHits.length > 0 || Object.keys(redactionStats).length > 0) && (
+              <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 text-[11px] space-y-2">
+                <div className="text-[11px] font-semibold text-neutral-600">Detection stats</div>
+                {redactionLastSummary && (
+                  <div className="font-mono text-neutral-700 break-all">{redactionLastSummary}</div>
+                )}
+                {Object.keys(redactionStats).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(redactionStats).map(([k, n]) => (
+                      <span key={k} className="rounded-full bg-white border border-neutral-200 px-2 py-0.5 font-mono text-[10px] text-neutral-600">
+                        {k}: {n}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {redactionHits.length > 0 && (
+                  <div className="space-y-1 pt-1 border-t border-neutral-200">
+                    <div className="text-[10px] text-neutral-500">Recent hits (value masked: first/last chars only)</div>
+                    <div className="max-h-40 overflow-y-auto space-y-1">
+                      {[...redactionHits].reverse().map((h, i) => (
+                        <div key={i} className="flex items-center justify-between gap-2 rounded-lg bg-white border border-neutral-200 px-2 py-1 font-mono text-[10px]">
+                          <span className="text-neutral-700 truncate">{h.rule}</span>
+                          <span className="text-neutral-500 shrink-0">{h.preview} · {h.length} chars</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Storage & Limits */}

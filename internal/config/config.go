@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -194,6 +195,21 @@ type rawConfig struct {
 	Providers        []rawProvider `json:"providers"`
 	Groups           []rawGroup    `json:"groups"`
 	Keys             []rawKey      `json:"keys"`
+	Redaction        *rawRedaction `json:"redaction"`
+}
+
+type rawRedaction struct {
+	Mode                *string                   `json:"mode"`
+	Values              []domain.RedactionValue   `json:"values"`
+	IncludeProviderKeys *bool                     `json:"includeProviderKeys"`
+	BuiltinPatterns     *bool                     `json:"builtinPatterns"`
+	EntropyDetection    *bool                     `json:"entropyDetection"`
+	EntropyMinLength    *int                      `json:"entropyMinLength"`
+	EntropyMinChars     *int                      `json:"entropyMinChars"`
+	Patterns            []domain.RedactionPattern `json:"patterns"`
+	Allowlist           []string                  `json:"allowlist"`
+	InjectHint          *bool                     `json:"injectHint"`
+	RestoreResponses    *bool                     `json:"restoreResponses"`
 }
 
 type rawProvider struct {
@@ -301,7 +317,39 @@ func mergeConfig(base *domain.Config, raw *rawConfig, m map[string]json.RawMessa
 		}
 		out.Keys = ks
 	}
+	if raw.Redaction != nil {
+		rr := raw.Redaction
+		mode := "off"
+		if rr.Mode != nil {
+			mode = *rr.Mode
+		}
+		out.Redaction = domain.Redaction{
+			Mode:                strings.ToLower(strings.TrimSpace(mode)),
+			Values:              rr.Values,
+			IncludeProviderKeys: boolOr(rr.IncludeProviderKeys, base.Redaction.IncludeProviderKeys),
+			BuiltinPatterns:     boolPtrOr(rr.BuiltinPatterns, base.Redaction.BuiltinPatterns, true),
+			EntropyDetection:    boolPtrOr(rr.EntropyDetection, base.Redaction.EntropyDetection, false),
+			EntropyMinLength:    intOr(rr.EntropyMinLength, base.Redaction.EntropyMinLength),
+			EntropyMinChars:     intOr(rr.EntropyMinChars, base.Redaction.EntropyMinChars),
+			Patterns:            rr.Patterns,
+			Allowlist:           rr.Allowlist,
+			InjectHint:          boolPtrOr(rr.InjectHint, base.Redaction.InjectHint, true),
+			RestoreResponses:    boolPtrOr(rr.RestoreResponses, base.Redaction.RestoreResponses, true),
+		}
+	}
 	return &out
+}
+
+func boolPtrOr(v *bool, base *bool, def bool) *bool {
+	if v != nil {
+		b := *v
+		return &b
+	}
+	if base != nil {
+		b := *base
+		return &b
+	}
+	return &def
 }
 
 func (rp rawProvider) toProvider() domain.Provider {
@@ -363,6 +411,32 @@ func normalize(cfg *domain.Config) *domain.Config {
 	if cfg.AllowedIPs == nil {
 		cfg.AllowedIPs = []string{}
 	}
+	if cfg.Redaction.Mode == "" {
+		cfg.Redaction.Mode = "off"
+	}
+	cfg.Redaction.Mode = strings.ToLower(strings.TrimSpace(cfg.Redaction.Mode))
+	if cfg.Redaction.BuiltinPatterns == nil {
+		b := true
+		cfg.Redaction.BuiltinPatterns = &b
+	}
+	if cfg.Redaction.EntropyDetection == nil {
+		b := false
+		cfg.Redaction.EntropyDetection = &b
+	}
+	if cfg.Redaction.EntropyMinLength <= 0 {
+		cfg.Redaction.EntropyMinLength = domain.DefaultEntropyMinLength
+	}
+	if cfg.Redaction.EntropyMinChars <= 0 {
+		cfg.Redaction.EntropyMinChars = domain.DefaultEntropyMinChars
+	}
+	if cfg.Redaction.InjectHint == nil {
+		b := true
+		cfg.Redaction.InjectHint = &b
+	}
+	if cfg.Redaction.RestoreResponses == nil {
+		b := true
+		cfg.Redaction.RestoreResponses = &b
+	}
 	return cfg
 }
 
@@ -385,6 +459,30 @@ func validate(cfg *domain.Config) error {
 	}
 	if cfg.MaxRequestBodyMB < 0 {
 		return fmt.Errorf("config: maxRequestBodyMB must be >= 0, got %d", cfg.MaxRequestBodyMB)
+	}
+	switch cfg.Redaction.Mode {
+	case "off", "shadow", "enforce":
+	default:
+		return fmt.Errorf("config: redaction.mode %q must be one of off|shadow|enforce", cfg.Redaction.Mode)
+	}
+	for _, v := range cfg.Redaction.Values {
+		if strings.TrimSpace(v.Value) == "" && strings.TrimSpace(v.Env) == "" {
+			return fmt.Errorf("config: redaction value %q needs value or env", v.Name)
+		}
+	}
+	for _, p := range cfg.Redaction.Patterns {
+		if p.Name == "" || p.Pattern == "" {
+			return fmt.Errorf("config: redaction pattern requires name and pattern")
+		}
+		if _, err := regexp.Compile(p.Pattern); err != nil {
+			return fmt.Errorf("config: redaction pattern %q invalid regex: %w", p.Name, err)
+		}
+	}
+	if cfg.Redaction.EntropyMinLength < 8 {
+		return fmt.Errorf("config: redaction.entropyMinLength must be >= 8, got %d", cfg.Redaction.EntropyMinLength)
+	}
+	if cfg.Redaction.EntropyMinChars < 2 {
+		return fmt.Errorf("config: redaction.entropyMinChars must be >= 2, got %d", cfg.Redaction.EntropyMinChars)
 	}
 	seen := map[string]bool{}
 	for _, p := range cfg.Providers {

@@ -44,6 +44,10 @@ func New(cfg *config.Manager, sys *logstore.SystemStore) *Logger {
 	return &Logger{cfg: cfg, sys: sys, recentN: 200}
 }
 
+// System exposes the underlying system log store (used by status endpoints
+// and tests that need to verify persisted log content).
+func (l *Logger) System() *logstore.SystemStore { return l.sys }
+
 // ShortRequestID returns a random 16-hex request identifier.
 func ShortRequestID() string {
 	b := make([]byte, 8)

@@ -160,17 +160,52 @@ type ProviderGroup struct {
 	CreatedAt string       `json:"createdAt"`
 }
 
+// RedactionValue is an exact secret to protect, optionally with a name that
+// is exposed to the model (never its value). Value holds the literal secret;
+// Env names an environment variable to read the secret from at runtime, so the
+// plaintext never has to live in config.json.
+type RedactionValue struct {
+	Name  string `json:"name,omitempty"`
+	Value string `json:"value,omitempty"`
+	Env   string `json:"env,omitempty"`
+}
+
+// RedactionPattern is an additional custom detection regex.
+type RedactionPattern struct {
+	Name    string `json:"name"`
+	Pattern string `json:"pattern"`
+}
+
+// Redaction configures reversible secret redaction for outbound LLM requests.
+type Redaction struct {
+	Mode                string           `json:"mode,omitempty"` // off | shadow | enforce
+	Values              []RedactionValue `json:"values,omitempty"`
+	IncludeProviderKeys bool             `json:"includeProviderKeys,omitempty"`
+	BuiltinPatterns     *bool            `json:"builtinPatterns,omitempty"`
+	// EntropyDetection enables Layer C: keyword-independent detection of long
+	// high-entropy token-like strings (catches typos like "密 pass" and
+	// unlabelled random passwords). Defaults to false until shadow-validated.
+	EntropyDetection *bool              `json:"entropyDetection,omitempty"`
+	EntropyMinLength int                `json:"entropyMinLength,omitempty"`
+	EntropyMinChars  int                `json:"entropyMinChars,omitempty"`
+	Patterns         []RedactionPattern `json:"patterns,omitempty"`
+	Allowlist        []string           `json:"allowlist,omitempty"`
+	InjectHint       *bool              `json:"injectHint,omitempty"`
+	RestoreResponses *bool              `json:"restoreResponses,omitempty"`
+}
+
 // Settings is the subset of config exposed to the dashboard settings API.
 type Settings struct {
-	EnableVirtualKey bool     `json:"enableVirtualKey"`
-	EnableAdminAuth  bool     `json:"enableAdminAuth"`
-	LogDetail        string   `json:"logDetail"`
-	LogBody          bool     `json:"logBody"`
-	MaxLogSizeMB     int      `json:"maxLogSizeMB"`
-	MaxRequestLogs   int      `json:"maxRequestLogs"`
-	ActiveLogFile    int      `json:"activeLogFile"`
-	MaxRequestBodyMB int      `json:"maxRequestBodyMB"`
-	AllowedIPs       []string `json:"allowedIps"`
+	EnableVirtualKey bool      `json:"enableVirtualKey"`
+	EnableAdminAuth  bool      `json:"enableAdminAuth"`
+	LogDetail        string    `json:"logDetail"`
+	LogBody          bool      `json:"logBody"`
+	MaxLogSizeMB     int       `json:"maxLogSizeMB"`
+	MaxRequestLogs   int       `json:"maxRequestLogs"`
+	ActiveLogFile    int       `json:"activeLogFile"`
+	MaxRequestBodyMB int       `json:"maxRequestBodyMB"`
+	AllowedIPs       []string  `json:"allowedIps"`
+	Redaction        Redaction `json:"redaction"`
 }
 
 // Config is the runtime configuration persisted to config/config.json.
@@ -189,6 +224,7 @@ type Config struct {
 	Providers        []Provider      `json:"providers"`
 	Groups           []ProviderGroup `json:"groups,omitempty"`
 	Keys             []VirtualKey    `json:"keys"`
+	Redaction        Redaction       `json:"redaction,omitempty"`
 }
 
 // ToSettings converts the config into the dashboard-facing settings object.
@@ -203,8 +239,77 @@ func (c *Config) ToSettings() Settings {
 		ActiveLogFile:    orInt(c.ActiveLogFile, 1),
 		MaxRequestBodyMB: orInt(c.MaxRequestBodyMB, 10),
 		AllowedIPs:       orStringSlice(c.AllowedIPs),
+		Redaction:        c.Redaction.normalized(),
 	}
 }
+
+// normalized fills in defaults for the pointer-valued redaction flags and
+// strips secret values so Settings can be safely returned by the API.
+func (r Redaction) normalized() Redaction {
+	out := Redaction{
+		Mode:                r.Mode,
+		IncludeProviderKeys: r.IncludeProviderKeys,
+		BuiltinPatterns:     boolPtr(true),
+		EntropyDetection:    boolPtr(false),
+		EntropyMinLength:    entropyMinLength(r.EntropyMinLength),
+		EntropyMinChars:     entropyMinChars(r.EntropyMinChars),
+		InjectHint:          boolPtr(true),
+		RestoreResponses:    boolPtr(true),
+	}
+	if r.BuiltinPatterns != nil {
+		out.BuiltinPatterns = boolPtr(*r.BuiltinPatterns)
+	}
+	if r.EntropyDetection != nil {
+		out.EntropyDetection = boolPtr(*r.EntropyDetection)
+	}
+	if r.InjectHint != nil {
+		out.InjectHint = boolPtr(*r.InjectHint)
+	}
+	if r.RestoreResponses != nil {
+		out.RestoreResponses = boolPtr(*r.RestoreResponses)
+	}
+	// Never expose secret values through the settings API: only names remain.
+	for _, v := range r.Values {
+		name := v.Name
+		if name == "" && v.Env != "" {
+			name = v.Env
+		}
+		out.Values = append(out.Values, RedactionValue{Name: name, Env: v.Env})
+	}
+	for _, p := range r.Patterns {
+		out.Patterns = append(out.Patterns, RedactionPattern{Name: p.Name})
+	}
+	out.Allowlist = append([]string(nil), r.Allowlist...)
+	return out
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+// Defaults for the Layer C entropy detector, shared by config and engine.
+const (
+	DefaultEntropyMinLength = 12
+	DefaultEntropyMinChars  = 4
+)
+
+func entropyMinLength(v int) int {
+	if v <= 0 {
+		return DefaultEntropyMinLength
+	}
+	return v
+}
+
+func entropyMinChars(v int) int {
+	if v <= 0 {
+		return DefaultEntropyMinChars
+	}
+	return v
+}
+
+// EntropyLength returns the effective minimum length for entropy detection.
+func (r Redaction) EntropyLength() int { return entropyMinLength(r.EntropyMinLength) }
+
+// EntropyChars returns the effective minimum distinct-character count.
+func (r Redaction) EntropyChars() int { return entropyMinChars(r.EntropyMinChars) }
 
 func orStringSlice(v []string) []string {
 	if v == nil {

@@ -1,0 +1,480 @@
+package redact
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"llmproxy/internal/domain"
+)
+
+func boolPtr(v bool) *bool { return &v }
+
+type testWriter struct{ *bytes.Buffer }
+
+func (w *testWriter) Header() http.Header        { return http.Header{} }
+func (w *testWriter) WriteHeader(statusCode int) {}
+
+func enforceConfig(values []domain.RedactionValue, providers map[string]string) *Engine {
+	return New(domain.Redaction{
+		Mode:                "enforce",
+		Values:              values,
+		IncludeProviderKeys: len(providers) > 0,
+		BuiltinPatterns:     boolPtr(true),
+		InjectHint:          boolPtr(true),
+		RestoreResponses:    boolPtr(true),
+	}, providers)
+}
+
+func TestExactAndBuiltinRedaction(t *testing.T) {
+	e := enforceConfig([]domain.RedactionValue{
+		{Name: "GITHUB_TOKEN", Value: "ghp_custom_secret_value_1234567890"},
+	}, map[string]string{"upstream": "sk-provider-secret-value-123456"})
+
+	in := "token=ghp_custom_secret_value_1234567890 and sk-provider-secret-value-123456 and ghp_123456789012345678901234567890123456"
+	out, added := e.RedactString(in)
+	if strings.Contains(out, "ghp_custom_secret_value_1234567890") || strings.Contains(out, "sk-provider-secret-value-123456") {
+		t.Fatalf("exact secrets leaked: %s", out)
+	}
+	if strings.Contains(out, "ghp_123456789012345678901234567890123456") {
+		t.Fatalf("builtin pattern leaked: %s", out)
+	}
+	if len(added) == 0 {
+		t.Fatal("expected pattern-detected value in added map")
+	}
+	// Restoring returns the original text for every placeholder.
+	restored := out
+	for tok, val := range added {
+		restored = strings.ReplaceAll(restored, tok, val)
+	}
+	// Exact placeholders can be restored via the vault.
+	restored = e.Restore(restored)
+	if restored != in {
+		t.Fatalf("round-trip mismatch:\n got: %s\nwant: %s", restored, in)
+	}
+}
+
+func TestAllowlistAndIdempotence(t *testing.T) {
+	e := New(domain.Redaction{
+		Mode:            "enforce",
+		Values:          []domain.RedactionValue{{Name: "K", Value: "ghp_abcdefghijklmnopqrstuvwxyz0123456789"}},
+		BuiltinPatterns: boolPtr(true),
+		Allowlist:       []string{"ghp_abcdefghijklmnopqrstuvwxyz0123456789"},
+	}, nil)
+	in := "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	out, _ := e.RedactString(in)
+	if out != in {
+		t.Fatalf("allowlisted value was redacted: %s", out)
+	}
+	e2 := enforceConfig([]domain.RedactionValue{{Name: "K", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
+	once, _ := e2.RedactString("x ghp_0123456789abcdefghijklmnopqrstuvwxyz")
+	twice, _ := e2.RedactString(once)
+	if once != twice {
+		t.Fatalf("not idempotent: %s vs %s", once, twice)
+	}
+}
+
+func TestShadowModeDoesNotRestore(t *testing.T) {
+	e := New(domain.Redaction{Mode: "shadow", Values: []domain.RedactionValue{{Name: "K", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}}, nil)
+	in := "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+	out, _ := e.RedactString(in)
+	if out != in {
+		t.Fatalf("shadow mode rewrote text: %s", out)
+	}
+	if e.StatsSnapshot()["exact:K"] != 1 {
+		t.Fatalf("shadow mode did not record detection: %v", e.StatsSnapshot())
+	}
+	if e.ShouldRestore() {
+		t.Fatal("shadow mode should not restore")
+	}
+}
+
+func TestBodyRedactionAndHint(t *testing.T) {
+	e := enforceConfig([]domain.RedactionValue{{Name: "GITHUB_TOKEN", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
+	body := map[string]interface{}{
+		"model": "auto",
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "use ghp_0123456789abcdefghijklmnopqrstuvwxyz"},
+		},
+	}
+	e.RedactBody(body, "/v1/chat/completions")
+	b, _ := json.Marshal(body)
+	if bytes.Contains(b, []byte("ghp_0123456789abcdefghijklmnopqrstuvwxyz")) {
+		t.Fatal("secret leaked in body")
+	}
+	if !strings.Contains(string(b), "Credentials available:") || !strings.Contains(string(b), "GITHUB_TOKEN=") {
+		t.Fatalf("missing credential hint: %s", b)
+	}
+	if body["model"] != "auto" {
+		t.Fatal("model field should not be rewritten")
+	}
+}
+
+func TestRestoringWriterAcrossChunks(t *testing.T) {
+	e := enforceConfig([]domain.RedactionValue{{Name: "K", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
+	redacted, _ := e.RedactString("secret is ghp_0123456789abcdefghijklmnopqrstuvwxyz end")
+	var buf bytes.Buffer
+	rw := NewRestoringWriter(&testWriter{&buf}, e)
+	// Split at every byte boundary to simulate worst-case SSE chunking.
+	for i := 0; i < len(redacted); i++ {
+		if _, err := rw.Write([]byte{redacted[i]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	want := "secret is ghp_0123456789abcdefghijklmnopqrstuvwxyz end"
+	if buf.String() != want {
+		t.Fatalf("chunked restore failed:\n got: %s\nwant: %s", buf.String(), want)
+	}
+}
+
+func TestAllowlistRegex(t *testing.T) {
+	e := New(domain.Redaction{
+		Mode:            "enforce",
+		BuiltinPatterns: boolPtr(true),
+		Allowlist:       []string{`^ghp_TEST[0-9]+$`},
+	}, nil)
+	value := "ghp_TEST12345678901234567890123456"
+	out, _ := e.RedactString(value)
+	if out != value {
+		t.Fatalf("regex allowlist failed: %s", out)
+	}
+}
+
+func BenchmarkRedactString(b *testing.B) {
+	e := enforceConfig([]domain.RedactionValue{
+		{Name: "K1", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"},
+		{Name: "K2", Value: "sk-provider-secret-value-1234567890"},
+	}, nil)
+	plain := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 2000) // ~90KB
+	withSecret := plain + " token=ghp_0123456789abcdefghijklmnopqrstuvwxyz"
+	b.SetBytes(int64(len(withSecret)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = e.RedactString(withSecret)
+	}
+}
+
+func TestEnvValueResolved(t *testing.T) {
+	t.Setenv("TEST_REDACT_TOKEN", "ghp_envsecret0123456789abcdefghijklmnop")
+	e := enforceConfig([]domain.RedactionValue{{Name: "GITHUB_TOKEN", Env: "TEST_REDACT_TOKEN"}}, nil)
+	out, _ := e.RedactString("use ghp_envsecret0123456789abcdefghijklmnop now")
+	if strings.Contains(out, "ghp_envsecret0123456789abcdefghijklmnop") {
+		t.Fatalf("env secret leaked: %s", out)
+	}
+	if !strings.Contains(out, "[SG:") {
+		t.Fatalf("env secret not redacted: %s", out)
+	}
+}
+
+func TestHintVariantsOnlyOnce(t *testing.T) {
+	e := enforceConfig([]domain.RedactionValue{{Name: "GITHUB_TOKEN", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
+	// Claude style array system prompt.
+	body := map[string]interface{}{
+		"system":   []interface{}{map[string]interface{}{"type": "text", "text": "be brief"}},
+		"messages": []interface{}{map[string]interface{}{"role": "user", "content": "hi"}},
+	}
+	e.RedactBody(body, "/v1/messages")
+	e.RedactBody(body, "/v1/messages")
+	sys, _ := body["system"].([]interface{})
+	if len(sys) != 2 {
+		t.Fatalf("system items = %d, want 2 (hint added once): %v", len(sys), sys)
+	}
+	// Responses style string instructions.
+	rb := map[string]interface{}{"instructions": "be brief"}
+	e.RedactBody(rb, "/v1/responses")
+	e.RedactBody(rb, "/v1/responses")
+	instr, _ := rb["instructions"].(string)
+	if n := strings.Count(instr, "Credentials available:"); n != 1 {
+		t.Fatalf("hint repeated %d times: %s", n, instr)
+	}
+	// No /v1 prefix.
+	cb := map[string]interface{}{"messages": []interface{}{map[string]interface{}{"role": "user", "content": "hi"}}}
+	e.RedactBody(cb, "/chat/completions")
+	msgs, _ := cb["messages"].([]interface{})
+	if len(msgs) != 2 {
+		t.Fatalf("chat hint not injected without /v1 prefix: %v", cb)
+	}
+}
+
+func TestPlaceholderDoesNotShieldFreshSecret(t *testing.T) {
+	e := enforceConfig([]domain.RedactionValue{
+		{Name: "A", Value: "ghp_existingplaceholder0123456789abcdef"},
+		{Name: "B", Value: "ghp_freshsecretafterplaceholder0123456789"},
+	}, nil)
+	once, _ := e.RedactString("a ghp_existingplaceholder0123456789abcdef b")
+	if strings.Contains(once, "ghp_existingplaceholder0123456789abcdef") {
+		t.Fatalf("first secret leaked: %s", once)
+	}
+	// Second pass over the already-redacted text carrying a new secret: the
+	// old placeholder must not prevent the new secret from being redacted.
+	twice, _ := e.RedactString(once + " and ghp_freshsecretafterplaceholder0123456789")
+	if strings.Contains(twice, "ghp_freshsecretafterplaceholder0123456789") {
+		t.Fatalf("fresh secret after existing placeholder leaked: %s", twice)
+	}
+	if !strings.Contains(twice, once) {
+		t.Fatalf("existing placeholder was altered: %q", twice)
+	}
+}
+
+func TestRestoringWriterFlushPartialPrefix(t *testing.T) {
+	e := enforceConfig([]domain.RedactionValue{{Name: "K", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
+	var buf bytes.Buffer
+	rw := NewRestoringWriter(&testWriter{&buf}, e)
+	if _, err := rw.Write([]byte("ends with partial [SG:0:ab")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "ends with partial [SG:0:ab" {
+		t.Fatalf("flush dropped partial prefix: %q", buf.String())
+	}
+}
+
+func TestStatsCountsShadowAndEnforce(t *testing.T) {
+	e := enforceConfig([]domain.RedactionValue{{Name: "K", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
+	e.RedactBody(map[string]interface{}{"messages": []interface{}{map[string]interface{}{"role": "user", "content": "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}}, "/v1/chat/completions")
+	snap := e.StatsSnapshot()
+	if snap["exact:K"] != 1 {
+		t.Fatalf("exact:K = %d, want 1 (%v)", snap["exact:K"], snap)
+	}
+}
+
+// Compatibility helper: some clients/models wrap tool arguments or SSE payloads
+// in base64 or percent-encoding. The built-in detectors only cover plain text;
+// documented as a limitation, exact values are still caught when they appear
+// literally or after JSON unescaping (which happens before redaction).
+
+func TestContextualShortCredentials(t *testing.T) {
+	e := enforceConfig(nil, nil)
+	positives := []string{
+		"我的密码是 hunter2xK9mPq",
+		"密码：aB3$kL",
+		"口令为 qwe123!@#",
+		"password: aB3$kL",
+		"password=hunter2",
+		"token: x9Kp2mQ",
+		"secret: s3kr!tValue",
+	}
+	for _, s := range positives {
+		out, _ := e.RedactString(s)
+		if out == s {
+			t.Errorf("missed contextual secret: %q", s)
+		}
+		// Key name and separator must be preserved.
+		head := s[:strings.Index(s, " ")+1]
+		if !strings.HasPrefix(out, head) {
+			t.Errorf("key context lost for %q -> %q", s, out)
+		}
+	}
+	negatives := []string{
+		"密码错误，请重试一下",
+		"password: my password is long",
+		"the password policy requires 12 characters",
+		"密码是 123456", // pure digits are too ambiguous to redact blindly
+	}
+	for _, s := range negatives {
+		if out, _ := e.RedactString(s); out != s {
+			t.Errorf("false positive for %q -> %q", s, out)
+		}
+	}
+}
+
+func entropyEngine() *Engine {
+	tr, en := true, true
+	return New(domain.Redaction{
+		Mode:             "enforce",
+		BuiltinPatterns:  &tr,
+		EntropyDetection: &en,
+	}, nil)
+}
+
+// Layer C: keyword-independent high-entropy token detection. Catches typos
+// like "密 pass=..." and unlabelled random passwords.
+func TestEntropyDetectsUnlabelledSecrets(t *testing.T) {
+	e := entropyEngine()
+	positives := []string{
+		"密 pass is hunter2xK9mPq",
+		"here: xK9mPq2vRt7Lw4nBz8Qf3jHs",
+		"value k9Qm2vPz7Lw4nB8x!Tq end",
+		"口令 x9Kp2mQabcdef",
+	}
+	for _, s := range positives {
+		out, _ := e.RedactString(s)
+		if out == s {
+			t.Errorf("missed high-entropy secret: %q", s)
+		}
+		if !strings.Contains(out, "[SG:E:") {
+			t.Errorf("expected entropy placeholder for %q, got %q", s, out)
+		}
+	}
+}
+
+func TestEntropySkipsStructuralTokens(t *testing.T) {
+	e := entropyEngine()
+	negatives := []string{
+		"https://example.com/very/long/path/with/many/parts/and/more",
+		"the quick brown fox jumps over the lazy dog",
+		"application/json",
+		"AbstractSingletonProxyFactoryBean",
+		"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+		"550e8400-e29b-41d4-a716-446655440000",
+		"base64.StdEncoding",
+		"redaction_test.go",
+		"dGhpcyBpcyBhIHRlc3Qgc3RyaW5nIHRoYXQgaXMgYmFzZTY0IGVuY29kZWQ=",
+		"/home/user/.config/opencode/opencode.json",
+	}
+	for _, s := range negatives {
+		if out, _ := e.RedactString(s); out != s {
+			t.Errorf("false positive for %q -> %q", s, out)
+		}
+	}
+}
+
+func TestEntropyOffByDefault(t *testing.T) {
+	e := enforceConfig(nil, nil)
+	in := "here: xK9mPq2vRt7Lw4nBz8Qf3jHs"
+	if out, _ := e.RedactString(in); out != in {
+		t.Fatalf("entropy rule ran while disabled: %q", out)
+	}
+}
+
+func TestEntropyCustomThresholds(t *testing.T) {
+	tr, en := true, true
+	e := New(domain.Redaction{
+		Mode:             "enforce",
+		BuiltinPatterns:  &tr,
+		EntropyDetection: &en,
+		EntropyMinLength: 20,
+		EntropyMinChars:  6,
+	}, nil)
+	if out, _ := e.RedactString("short: xK9mPq2vRt7Lw"); out != "short: xK9mPq2vRt7Lw" {
+		t.Errorf("minLength ignored: %q", out)
+	}
+	long := "longer: xK9mPq2vRt7Lw4nBz8Qf3jHs"
+	if out, _ := e.RedactString(long); out == long {
+		t.Errorf("long token should be detected with minLength=20")
+	}
+}
+
+func TestHitsRecordMaskedPreview(t *testing.T) {
+	e := enforceConfig(nil, nil)
+	// 18-char value matches both the strict (>=16) and relaxed (>=6) rules.
+	value := "hunter2xK9mPqLonger"
+	secret := "password=" + value
+	if out, _ := e.RedactString(secret); out == secret {
+		t.Fatalf("expected hit for %q", secret)
+	}
+	hits := e.Hits()
+	if len(hits) == 0 {
+		t.Fatalf("expected hits, got none")
+	}
+	foundValue := false
+	for _, h := range hits {
+		if strings.Contains(h.Preview, value) {
+			t.Fatalf("preview leaked full value: %q", h.Preview)
+		}
+		if h.Length == len(value) {
+			foundValue = true
+		}
+	}
+	if !foundValue {
+		t.Fatalf("expected a hit with the value length, got %v", hits)
+	}
+	// The hit list is capped so it cannot grow without bound.
+	for i := 0; i < maxRecordedHits+10; i++ {
+		e.RedactString("token=abcdefghijklmnopqrstuvwxyz" + string(rune('A'+i%26)))
+	}
+	if got := len(e.Hits()); got > maxRecordedHits {
+		t.Fatalf("hits capped at %d, got %d", maxRecordedHits, got)
+	}
+	// Short values are fully masked.
+	if got := maskValue("abcdef"); got != "a****f" {
+		t.Fatalf("maskValue = %q", got)
+	}
+	if got := maskValue("abc"); got != "***" {
+		t.Fatalf("maskValue short = %q", got)
+	}
+}
+
+// Real-world escaped JSON: \"secret\":\"...\" inside a shell command string.
+func TestEscapedJSONAssignment(t *testing.T) {
+	tr := true
+	e := New(domain.Redaction{Mode: "enforce", BuiltinPatterns: &tr}, nil)
+	positives := []string{
+		`-d "{\"identity\":\"scyslz@163.com\",\"secret\":\"Lz.123456\"}"`,
+		`{"secret":"Lz123456"}`,
+		`password: hunter2xK9mPq`,
+		`\"password\":\"hunter2xK9mPq\"`,
+	}
+	for _, c := range positives {
+		out, _ := e.RedactString(c)
+		if out == c {
+			t.Errorf("missed escaped JSON secret: %s", c)
+		}
+	}
+	negatives := []string{
+		`"password": "please reset my password"`,
+		`uses secret handling in the docs`,
+	}
+	for _, c := range negatives {
+		if out, _ := e.RedactString(c); out != c {
+			t.Errorf("false positive for %s -> %s", c, out)
+		}
+	}
+}
+
+// Authorization: Bearer <value> must always be masked so upstream content
+// filters cannot flag example/placeholder tokens in docs or history.
+func TestBearerTokenAlwaysMasked(t *testing.T) {
+	e := enforceConfig(nil, nil)
+	cases := []string{
+		"Authorization: Bearer gateway-short-token",
+		"authorization: bearer x",
+		`\"Authorization\": \"Bearer xK9mPq2vRt\"`,
+		"authorization=Bearer abc.def-ghi",
+		"Authorization: Basic ...",
+		"Authorization: Basic dXNlcjpwYXNz",
+		"Authorization: Token abc",
+		"X-Authorization: Basic x",
+	}
+	for _, c := range cases {
+		out, _ := e.RedactString(c)
+		if out == c {
+			t.Errorf("missed bearer: %s", c)
+		}
+		if strings.Contains(out, "Bearer gateway-short-token") || strings.Contains(out, "Bearer xK9mPq2vRt") {
+			t.Errorf("bearer value leaked: %s", out)
+		}
+		if strings.Contains(out, "Bearer [SG:") || strings.Contains(out, "Basic [SG:") || strings.Contains(out, "Token [SG:") {
+			t.Errorf("scheme pair not fully masked: %s", out)
+		}
+	}
+	// Without a value there is nothing to mask.
+	if out, _ := e.RedactString("Authorization: Bearer"); out != "Authorization: Bearer" {
+		t.Errorf("bare prefix changed: %q", out)
+	}
+	// Ordinary prose is not touched.
+	if out, _ := e.RedactString("Bearer forms are documented here"); out != "Bearer forms are documented here" {
+		t.Errorf("false positive: %q", out)
+	}
+}
+
+func TestAssignmentDoesNotSpanNewlines(t *testing.T) {
+	e := enforceConfig(nil, nil)
+	// YAML key on the next line is not a value of the previous key.
+	in := "authorization:\n  required_groups:\n    - users"
+	out, _ := e.RedactString(in)
+	if out != in {
+		t.Errorf("unexpected cross-line redaction: %q", out)
+	}
+	// Same structure in one line still matches.
+	if out, _ := e.RedactString("authorization: required_groups"); !strings.Contains(out, "[SG:") {
+		t.Errorf("same-line assignment missed: %q", out)
+	}
+}

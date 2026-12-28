@@ -109,6 +109,7 @@ func Run(cfg *config.Manager, sysStore *logstore.SystemStore, reqStore *logstore
 			http.Error(w, "Method not allowed", 405)
 		}
 	})
+	mux.HandleFunc("/api/redaction/status", hand.HandleRedactionStatus)
 
 	// --- Keys ---
 	mux.HandleFunc("/api/keys", func(w http.ResponseWriter, r *http.Request) {

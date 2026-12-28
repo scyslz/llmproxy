@@ -19,6 +19,7 @@ import (
 	"llmproxy/internal/lazyhealth"
 	"llmproxy/internal/logging"
 	"llmproxy/internal/logstore"
+	"llmproxy/internal/redact"
 )
 
 const (
@@ -45,12 +46,13 @@ type App struct {
 	Logger  *logging.Logger
 	ReqLog  *logstore.RequestStore
 	Health  *lazyhealth.Tracker
+	Redact  *redactionHolder
 }
 
 // NewApp 构造代理引擎。
 func NewApp(cfg *config.Manager, br *circuit.Breaker, cl *Client,
 	log *logging.Logger, req *logstore.RequestStore, health *lazyhealth.Tracker) *App {
-	return &App{Cfg: cfg, Breaker: br, Client: cl, Logger: log, ReqLog: req, Health: health}
+	return &App{Cfg: cfg, Breaker: br, Client: cl, Logger: log, ReqLog: req, Health: health, Redact: newRedactionHolder(cfg)}
 }
 
 // handlerCtx 携带单次转发所需上下文。
@@ -60,6 +62,7 @@ type handlerCtx struct {
 	method        string
 	requestID     string
 	cfg           *domain.Config
+	redact        *redact.Engine
 	logDetail     string
 	logBody       bool
 	apiKey        string
@@ -74,6 +77,7 @@ type handlerCtx struct {
 	lastStatus    int
 	lastProvider  string
 	failureLogged bool
+	redactSummary string
 }
 
 func (h *handlerCtx) proxyLog(a *App, level, msg string) {
@@ -443,6 +447,7 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	h.logDetail = orDefault(h.cfg.LogDetail, "basic")
 	h.logBody = h.cfg.LogBody
+	h.redact = a.Redact.current()
 	h.proxyLog(a, logging.LevelInfo, "[API Proxy] "+h.method+" "+h.origPath+" initiated")
 
 	// 解析请求体
@@ -472,6 +477,30 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				reqBody = nil
+			} else if reqBody != nil {
+				// Always attribute the current engine, even when redaction is
+				// off, so requestModel capture below never dereferences nil.
+				h.redact = a.Redact.current()
+				if h.redact.Active() {
+					// Redact once, before protocol conversion, provider fallback and
+					// logging. Shadow mode only counts detections without rewriting.
+					if h.redact.Enforce() {
+						report := h.redact.RedactBodyReport(reqBody, h.origPath)
+						h.redactSummary = redact.FormatReport("redaction enforced:", report)
+						if b, err := json.Marshal(reqBody); err == nil {
+							rawBody = b
+						}
+					} else {
+						report := h.redact.ShadowBodyReport(reqBody, h.origPath)
+						h.redactSummary = redact.FormatReport("redaction shadow:", report)
+					}
+					if h.redactSummary != "" {
+						// Counts only (rule names + hit counts), never secret values.
+						h.proxyLog(a, logging.LevelInfo, "[API Proxy Redaction] "+h.redactSummary)
+					}
+				} else if model, ok := reqBody["model"].(string); ok {
+					h.reqModel = model
+				}
 			}
 		}
 	} else {
@@ -500,8 +529,10 @@ func (a *App) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if model, ok := reqBody["model"].(string); ok {
-		h.reqModel = model
+	if reqBody != nil {
+		if model, ok := reqBody["model"].(string); ok {
+			h.reqModel = model
+		}
 	}
 	// Claude 客户端从 /v1/models 拿到的是自动加前缀的可见 ID；转发上游前
 	// 还原为配置里的真实模型名。
@@ -647,6 +678,9 @@ func (a *App) handlePassthrough(w http.ResponseWriter, r *http.Request, h *handl
 			hdr.Set(k, v)
 		}
 	}
+	// On the passthrough path the response body is copied byte-for-byte, so
+	// honour the client's encoding negotiation. (Converted paths always parse
+	// upstream bodies and therefore never ask for compressed responses.)
 	sem := a.Sem(p.ID, p.Concurrency)
 	if sem != nil {
 		sem.Acquire()
@@ -719,20 +753,23 @@ func (a *App) handlePassthrough(w http.ResponseWriter, r *http.Request, h *handl
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	rw := redact.NewRestoringWriter(w, h.redact)
+	defer func() {
+		_ = rw.Flush()
+		rw.FlushWriter()
+	}()
 	buf := make([]byte, 32*1024)
 	statusOut := resp.StatusCode
 	errMsg := ""
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			if _, werr := rw.Write(buf[:n]); werr != nil {
 				errMsg = "client closed connection"
 				statusOut = 499
 				break
 			}
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
+			rw.FlushWriter()
 		}
 		if rerr == io.EOF {
 			break
@@ -769,6 +806,10 @@ func (a *App) forwardOnce(h *handlerCtx, p *Provider, candBody map[string]interf
 	}
 	hdr := http.Header{}
 	hdr.Set("Content-Type", "application/json")
+	// We parse the upstream body (JSON or SSE) and may rewrite placeholders in
+	// it, so ask for an uncompressed stream. Transparent HTTP decompression is
+	// bypassed when the caller sets Accept-Encoding explicitly.
+	hdr.Set("Accept-Encoding", "identity")
 	// 级联场景：provider 未配置 apiKey 时透传客户端的虚拟密钥，
 	// 让下一级 llmproxy 能鉴权。与 passthrough 分支保持一致。
 	upstreamKey := p.APIKey
@@ -844,7 +885,8 @@ func (a *App) forwardOnce(h *handlerCtx, p *Provider, candBody map[string]interf
 		if h.logBody && h.detailActiveFor(resp.StatusCode) {
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			if len(bodyBytes) > 0 {
-				h.proxyLog(a, logging.LevelInfo, "[API Proxy Response Body] "+string(bodyBytes))
+				logged := RedactResponseText(h.redact, string(bodyBytes))
+				h.proxyLog(a, logging.LevelInfo, "[API Proxy Response Body] "+logged)
 			}
 			io.Copy(io.Discard, resp.Body)
 		} else {
@@ -869,6 +911,12 @@ func (a *App) streamResponse(w http.ResponseWriter, r *http.Request, h *handlerC
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+
+	rw := redact.NewRestoringWriter(w, h.redact)
+	defer func() {
+		_ = rw.Flush()
+		rw.FlushWriter()
+	}()
 
 	detailActive := h.detailActiveFor(resp.StatusCode)
 	if detailActive {
@@ -903,14 +951,12 @@ func (a *App) streamResponse(w http.ResponseWriter, r *http.Request, h *handlerC
 					}
 				}
 			}
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			if _, werr := rw.Write(buf[:n]); werr != nil {
 				errMsg = "client closed connection"
 				statusOut = 499
 				break
 			}
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
+			rw.FlushWriter()
 		}
 		if err == io.EOF {
 			break
@@ -927,6 +973,8 @@ func (a *App) streamResponse(w http.ResponseWriter, r *http.Request, h *handlerC
 		}
 	}
 	resp.Body.Close()
+	_ = rw.Flush()
+	rw.FlushWriter()
 
 	if errMsg == "" {
 		if stream {
@@ -948,7 +996,8 @@ func (a *App) streamResponse(w http.ResponseWriter, r *http.Request, h *handlerC
 	h.upstreamModel = upstreamModel
 
 	if h.logBody && h.detailActiveFor(statusOut) && body.Len() > 0 {
-		h.proxyLog(a, logging.LevelInfo, "[API Proxy Response Body] "+body.String())
+		logged := RedactResponseText(h.redact, body.String())
+		h.proxyLog(a, logging.LevelInfo, "[API Proxy Response Body] "+logged)
 	}
 
 	switch {

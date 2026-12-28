@@ -16,6 +16,7 @@ import (
 	"llmproxy/internal/auth"
 	"llmproxy/internal/domain"
 	"llmproxy/internal/logging"
+	"llmproxy/internal/redact"
 )
 
 // HandleModels 处理 /v1/models（绑定语义与 /v1/* 共享）。
@@ -362,6 +363,7 @@ func (a *App) HandleDirectChat(w http.ResponseWriter, r *http.Request, providerI
 		logDetail: logDetail,
 		userAgent: r.Header.Get("User-Agent"),
 	}
+	h.redact = a.Redact.current()
 	directLog("info", "[Provider Test] "+p.Name+" chat completions initiated")
 
 	base := strings.TrimRight(p.BaseURL, "/")
@@ -393,6 +395,7 @@ func (a *App) HandleDirectChat(w http.ResponseWriter, r *http.Request, providerI
 		writeJSON(w, 400, map[string]string{"error": "Invalid request body"})
 		return
 	}
+	rawBody = a.redactRequestBody(h, r.URL.Path, rawBody)
 
 	model := ""
 	var reqMeta struct {
@@ -404,6 +407,7 @@ func (a *App) HandleDirectChat(w http.ResponseWriter, r *http.Request, providerI
 
 	hdr := http.Header{}
 	hdr.Set("Content-Type", "application/json")
+	hdr.Set("Accept-Encoding", "identity")
 	if p.APIKey != "" {
 		hdr.Set("Authorization", "Bearer "+p.APIKey)
 	}
@@ -440,6 +444,8 @@ func (a *App) HandleDirectChat(w http.ResponseWriter, r *http.Request, providerI
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	rw := redact.NewRestoringWriter(w, h.redact)
+	defer func() { _ = rw.Flush() }()
 
 	stream := isStream(resp)
 	var parser UsageParser
@@ -457,14 +463,12 @@ func (a *App) HandleDirectChat(w http.ResponseWriter, r *http.Request, providerI
 			if stream {
 				parser.Push(string(buf[:n]))
 			}
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			if _, werr := rw.Write(buf[:n]); werr != nil {
 				errMsg = "client closed connection"
 				statusOut = 499
 				break
 			}
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
+			rw.FlushWriter()
 		}
 		if rerr == io.EOF {
 			break
@@ -541,6 +545,7 @@ func (a *App) HandleDirectResponses(w http.ResponseWriter, r *http.Request, prov
 		logDetail: logDetail,
 		userAgent: r.Header.Get("User-Agent"),
 	}
+	h.redact = a.Redact.current()
 	directLog("info", "[Provider Test] "+p.Name+" responses initiated")
 
 	rawBody, err := io.ReadAll(r.Body)
@@ -549,6 +554,7 @@ func (a *App) HandleDirectResponses(w http.ResponseWriter, r *http.Request, prov
 		writeJSON(w, 400, map[string]string{"error": "Invalid request body"})
 		return
 	}
+	rawBody = a.redactRequestBody(h, "/v1/responses", rawBody)
 
 	model := ""
 	var reqMeta struct {
@@ -562,6 +568,7 @@ func (a *App) HandleDirectResponses(w http.ResponseWriter, r *http.Request, prov
 
 	hdr := http.Header{}
 	hdr.Set("Content-Type", "application/json")
+	hdr.Set("Accept-Encoding", "identity")
 	if p.APIKey != "" {
 		hdr.Set("Authorization", "Bearer "+p.APIKey)
 	}
@@ -598,6 +605,8 @@ func (a *App) HandleDirectResponses(w http.ResponseWriter, r *http.Request, prov
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
+	rw := redact.NewRestoringWriter(w, h.redact)
+	defer func() { _ = rw.Flush() }()
 
 	stream := isStream(resp)
 	var parser UsageParser
@@ -615,14 +624,12 @@ func (a *App) HandleDirectResponses(w http.ResponseWriter, r *http.Request, prov
 			if stream {
 				parser.Push(string(buf[:n]))
 			}
-			if _, werr := w.Write(buf[:n]); werr != nil {
+			if _, werr := rw.Write(buf[:n]); werr != nil {
 				errMsg = "client closed connection"
 				statusOut = 499
 				break
 			}
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
+			rw.FlushWriter()
 		}
 		if rerr == io.EOF {
 			break

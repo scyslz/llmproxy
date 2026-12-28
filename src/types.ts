@@ -122,6 +122,31 @@ export interface RequestLogStats {
   timedCount?: number;
 }
 
+export interface RedactionValue {
+  name?: string;
+  value?: string;
+  env?: string;
+}
+
+export interface RedactionPattern {
+  name: string;
+  pattern?: string;
+}
+
+export interface RedactionSettings {
+  mode: "off" | "shadow" | "enforce";
+  values?: RedactionValue[];
+  includeProviderKeys?: boolean;
+  builtinPatterns?: boolean;
+  entropyDetection?: boolean;
+  entropyMinLength?: number;
+  entropyMinChars?: number;
+  patterns?: RedactionPattern[];
+  allowlist?: string[];
+  injectHint?: boolean;
+  restoreResponses?: boolean;
+}
+
 export interface Settings {
   enableVirtualKey: boolean;
   enableAdminAuth: boolean;
@@ -135,6 +160,7 @@ export interface Settings {
   trustProxy?: boolean;
   proxyFlagHeader?: string;
   proxyFlagValue?: string;
+  redaction?: RedactionSettings;
 }
 
 export interface Message {

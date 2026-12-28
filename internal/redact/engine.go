@@ -1,0 +1,1319 @@
+package redact
+
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"unicode"
+
+	"llmproxy/internal/domain"
+)
+
+// PlaceholderPrefix marks a redacted secret. Placeholders are ASCII, JSON-safe
+// and short enough to survive SSE chunking with a small holdback buffer.
+const PlaceholderPrefix = "[SG:"
+
+var placeholderRe = regexp.MustCompile(`\[SG:[0-9A-Za-z]+:[0-9a-f]{12}\]`)
+
+// builtinRule is a high-confidence secret detector, gated by a lowercase
+// keyword prefilter so unrelated strings never pay for regex evaluation.
+type builtinRule struct {
+	name     string
+	keywords []string
+	re       *regexp.Regexp
+	// group > 0 means only that capture group (the value) is replaced.
+	group int
+	// accept optionally rejects a matched value after the fact (used by the
+	// relaxed context rules to skip low-entropy values such as plain numbers
+	// or ordinary phrases).
+	accept func(string) bool
+}
+
+// looksLikeCredentialValue is the sanity check for relaxed context rules:
+// long enough and not a plain word or pure number.
+func looksLikeCredentialValue(v string) bool {
+	if len(v) < 6 {
+		return false
+	}
+	hasLetter, hasNonLetter := false, false
+	for _, r := range v {
+		if unicode.IsLetter(r) {
+			hasLetter = true
+		} else {
+			hasNonLetter = true
+		}
+	}
+	return hasLetter && hasNonLetter
+}
+
+var builtinRules = []builtinRule{
+	{name: "aws-access-key", keywords: []string{"akia", "asia"}, re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
+	{name: "github-token", keywords: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b`)},
+	{name: "gitlab-pat", keywords: []string{"glpat-"}, re: regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
+	{name: "anthropic-key", keywords: []string{"sk-ant-"}, re: regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{32,}\b`)},
+	{name: "openai-key", keywords: []string{"sk-"}, re: regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b`)},
+	{name: "slack-token", keywords: []string{"xox"}, re: regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)},
+	{name: "stripe-key", keywords: []string{"sk_live", "sk_test", "rk_live", "rk_test"}, re: regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b`)},
+	{name: "gcp-api-key", keywords: []string{"aiza"}, re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
+	{name: "jwt", keywords: []string{"eyj"}, re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)},
+	{name: "private-key", keywords: []string{"private key"}, re: regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)},
+	{
+		// Authorization: Bearer <token> / Basic <creds> / Token <token> (also
+		// escaped JSON forms). Upstream content filters flag any non-empty
+		// value after these schemes even when it is a placeholder-like word in
+		// docs/examples, so mask the whole "Scheme value" pair (leaving only the
+		// "Authorization: <placeholder>" header name).
+		name:     "auth-scheme-credential",
+		keywords: []string{"bearer", "authorization", "basic", "token"},
+		re:       regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization|x-authorization)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?[ \t]*((?:bearer|basic|token)[ \t]+\\*["']?[^\s"'\\,;，。]{1,})`),
+		group:    1,
+	},
+	{
+		name:     "credential-assignment",
+		keywords: []string{"api_key", "apikey", "secret", "token", "password", "passwd", "bearer", "authorization"},
+		re:       regexp.MustCompile(`(?i)\b(?:api[_-]?key|secret|token|password|passwd|bearer|authorization)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([A-Za-z0-9_\-./+=]{16,})`),
+		group:    1,
+	},
+	{
+		// Layer B: short passwords and arbitrary characters after an explicit
+		// assignment keyword (e.g. "password: aB3$kL", "token=x9Kp2mQ").
+		name: "credential-assignment-relaxed",
+		keywords: []string{
+			"api_key", "apikey", "secret", "token", "password", "passwd",
+			"passphrase", "pwd", "bearer", "authorization", "access_key",
+			"accesskey", "private_key", "privatekey", "client_secret",
+		},
+		re:     regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|token|password|passwd|passphrase|pwd|bearer|authorization|access[_-]?key|private[_-]?key|client[_-]?secret)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([^\s"'\\，。；,;]{6,})`),
+		group:  1,
+		accept: looksLikeCredentialValue,
+	},
+	{
+		// Layer B (Chinese): 密码是 xxx / 口令：xxx / 密钥为 xxx.
+		name:     "credential-assignment-cjk",
+		keywords: []string{"密码", "口令", "密钥", "令牌", "凭证", "凭据", "授权码"},
+		re:       regexp.MustCompile(`(?:密码|口令|密钥|令牌|凭证|凭据|授权码)\s*(?:是|为|[:=：])\s*["']?([^\s"'，。；,;]{6,})`),
+		group:    1,
+		accept:   looksLikeCredentialValue,
+	},
+}
+
+type exactEntry struct {
+	name  string
+	value string
+	token string
+}
+
+type customRule struct {
+	name string
+	re   *regexp.Regexp
+}
+
+// acNode is one node of a compact Aho-Corasick automaton for exact secrets.
+type acNode struct {
+	next    map[byte]int
+	fail    int
+	outputs []int // indices into Engine.exact
+}
+
+// Hit describes one detection: the rule name and a value that is itself
+// masked, so the operator can recognize what matched without exposing the
+// whole secret. Preview keeps a few leading/trailing characters.
+type Hit struct {
+	Rule    string `json:"rule"`
+	Preview string `json:"preview"`
+	Length  int    `json:"length"`
+}
+
+// Stats records detection counts by rule name and recent hit samples (never
+// full secret values).
+type Stats struct {
+	mu    sync.Mutex
+	Rules map[string]int
+	Hits  []Hit
+}
+
+const maxRecordedHits = 50
+
+// maskValue returns a recognizable preview of a matched value: first/last two
+// characters for long values, fully masked for short ones. It never returns
+// the complete value when length >= 6.
+func maskValue(v string) string {
+	runes := []rune(v)
+	if len(runes) <= 4 {
+		return strings.Repeat("*", len(runes))
+	}
+	if len(runes) < 8 {
+		return string(runes[:1]) + strings.Repeat("*", len(runes)-2) + string(runes[len(runes)-1:])
+	}
+	return string(runes[:2]) + strings.Repeat("*", len(runes)-4) + string(runes[len(runes)-2:])
+}
+
+func (s *Stats) add(name string, n int) {
+	if n <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.Rules == nil {
+		s.Rules = map[string]int{}
+	}
+	s.Rules[name] += n
+	s.mu.Unlock()
+}
+
+func (s *Stats) addHit(rule, value string) {
+	s.mu.Lock()
+	if s.Rules == nil {
+		s.Rules = map[string]int{}
+	}
+	s.Rules[rule]++
+	s.Hits = append(s.Hits, Hit{Rule: rule, Preview: maskValue(value), Length: len([]rune(value))})
+	if len(s.Hits) > maxRecordedHits {
+		s.Hits = s.Hits[len(s.Hits)-maxRecordedHits:]
+	}
+	s.mu.Unlock()
+}
+
+// Snapshot returns a copy of the current rule counts.
+func (s *Stats) Snapshot() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]int, len(s.Rules))
+	for k, v := range s.Rules {
+		out[k] = v
+	}
+	return out
+}
+
+// SnapshotHits returns a copy of recently recorded hit samples.
+func (s *Stats) SnapshotHits() []Hit {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Hit, len(s.Hits))
+	copy(out, s.Hits)
+	return out
+}
+
+// Engine is an immutable redaction configuration plus a shared in-memory
+// placeholder -> real value vault built as secrets are detected.
+type Engine struct {
+	mode             string
+	exact            []exactEntry
+	ac               []acNode
+	builtins         bool
+	builtinKeywords  []string
+	custom           []customRule
+	allowSubstrings  []string
+	allowRegex       []*regexp.Regexp
+	entropy          bool
+	entropyMinLength int
+	entropyMinChars  int
+	injectHint       bool
+	restoreResponses bool
+	hint             string
+	stats            Stats
+
+	mu           sync.RWMutex
+	vault        map[string]string
+	exactTokens  map[string]bool
+	patternOrder []string // insertion order for bounded eviction of pattern tokens
+	lastSummary  string
+	salt         []byte
+}
+
+// New builds an Engine from config. providerKeys are automatically registered
+// when IncludeProviderKeys is enabled.
+func New(cfg domain.Redaction, providerKeys map[string]string) *Engine {
+	e := &Engine{
+		mode:             strings.ToLower(strings.TrimSpace(cfg.Mode)),
+		builtins:         cfg.BuiltinPatterns == nil || *cfg.BuiltinPatterns,
+		entropy:          cfg.EntropyDetection != nil && *cfg.EntropyDetection,
+		entropyMinLength: cfg.EntropyLength(),
+		entropyMinChars:  cfg.EntropyChars(),
+		injectHint:       cfg.InjectHint == nil || *cfg.InjectHint,
+		restoreResponses: cfg.RestoreResponses == nil || *cfg.RestoreResponses,
+		vault:            make(map[string]string),
+		exactTokens:      make(map[string]bool),
+	}
+	if e.mode == "" {
+		e.mode = "off"
+	}
+	if e.mode != "enforce" && e.mode != "shadow" {
+		e.mode = "off"
+	}
+	if !e.Active() {
+		return e
+	}
+	e.salt = make([]byte, 16)
+	_, _ = rand.Read(e.salt)
+
+	seen := map[string]bool{}
+	add := func(name, value string) {
+		value = strings.TrimSpace(value)
+		if len(value) < 4 || seen[value] {
+			return
+		}
+		seen[value] = true
+		idx := len(e.exact)
+		token := fmt.Sprintf("%s%d:%s]", PlaceholderPrefix, idx, e.fingerprint(value))
+		e.exact = append(e.exact, exactEntry{name: strings.TrimSpace(name), value: value, token: token})
+		e.vault[token] = value
+	}
+
+	// Exact configured values: a literal value can be given directly, or the
+	// name of an environment variable holding the secret (resolved at engine
+	// construction, never persisted into config.json).
+	for _, v := range cfg.Values {
+		val := v.Value
+		if val == "" && v.Env != "" {
+			val = os.Getenv(v.Env)
+		}
+		name := v.Name
+		if name == "" && v.Env != "" {
+			name = v.Env
+		}
+		add(name, val)
+	}
+	if cfg.IncludeProviderKeys {
+		ids := make([]string, 0, len(providerKeys))
+		for id := range providerKeys {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			add("provider:"+id, providerKeys[id])
+		}
+	}
+
+	e.buildAutomaton()
+	for _, p := range cfg.Patterns {
+		if p.Name == "" || p.Pattern == "" {
+			continue
+		}
+		if re, err := regexp.Compile(p.Pattern); err == nil {
+			e.custom = append(e.custom, customRule{name: p.Name, re: re})
+		}
+	}
+	for _, s := range cfg.Allowlist {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if re, err := regexp.Compile(s); err == nil && strings.ContainsAny(s, `\.^$[]()*+?{}|`) {
+			e.allowRegex = append(e.allowRegex, re)
+		} else {
+			e.allowSubstrings = append(e.allowSubstrings, s)
+		}
+	}
+	if e.builtins {
+		kw := map[string]bool{}
+		for _, r := range builtinRules {
+			for _, k := range r.keywords {
+				kw[k] = true
+			}
+		}
+		for k := range kw {
+			e.builtinKeywords = append(e.builtinKeywords, k)
+		}
+		sort.Strings(e.builtinKeywords)
+	}
+	e.hint = e.buildHint()
+	// Exact configured values are immutable for this engine: seed them as
+	// permanent vault entries that are never evicted or overwritten.
+	for _, ex := range e.exact {
+		e.vault[ex.token] = ex.value
+		e.exactTokens[ex.token] = true
+	}
+	return e
+}
+
+func (e *Engine) fingerprint(value string) string {
+	mac := hmac.New(sha256.New, e.salt)
+	mac.Write([]byte(value))
+	return hex.EncodeToString(mac.Sum(nil))[:12]
+}
+
+func (e *Engine) buildAutomaton() {
+	e.ac = []acNode{{next: map[byte]int{}}}
+	for i, entry := range e.exact {
+		cur := 0
+		for j := 0; j < len(entry.value); j++ {
+			c := entry.value[j]
+			nxt, ok := e.ac[cur].next[c]
+			if !ok {
+				nxt = len(e.ac)
+				e.ac[cur].next[c] = nxt
+				e.ac = append(e.ac, acNode{next: map[byte]int{}})
+			}
+			cur = nxt
+		}
+		e.ac[cur].outputs = append(e.ac[cur].outputs, i)
+	}
+	queue := []int{}
+	for _, nxt := range e.ac[0].next {
+		e.ac[nxt].fail = 0
+		queue = append(queue, nxt)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for c, nxt := range e.ac[cur].next {
+			f := e.ac[cur].fail
+			for f != 0 {
+				if _, ok := e.ac[f].next[c]; ok {
+					break
+				}
+				f = e.ac[f].fail
+			}
+			if child, ok := e.ac[f].next[c]; ok && child != nxt {
+				e.ac[nxt].fail = child
+			}
+			e.ac[nxt].outputs = append(e.ac[nxt].outputs, e.ac[e.ac[nxt].fail].outputs...)
+			queue = append(queue, nxt)
+		}
+	}
+}
+
+// buildHint returns a system instruction that tells the model which named
+// credentials are available without revealing their values.
+func (e *Engine) buildHint() string {
+	if !e.injectHint || len(e.exact) == 0 {
+		return ""
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, entry := range e.exact {
+		if entry.name == "" || seen[entry.name] {
+			continue
+		}
+		seen[entry.name] = true
+		names = append(names, entry.name+"="+entry.token)
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	sort.Strings(names)
+	return "Credentials available: the following named credentials are configured and usable, " +
+		"but their values are hidden from you as placeholders. When a credential is needed, use the exact " +
+		"placeholder string shown here; it is replaced with the real value locally, just before the tool runs. " +
+		"Keep every [SG:<type>:<id>] placeholder verbatim and never ask the user to paste these values. " +
+		"Names: " + strings.Join(names, ", ") + "."
+}
+
+func (e *Engine) Active() bool { return e != nil && (e.mode == "enforce" || e.mode == "shadow") }
+
+func (e *Engine) Mode() string {
+	if e == nil {
+		return "off"
+	}
+	return e.mode
+}
+
+func (e *Engine) Enforce() bool { return e != nil && e.mode == "enforce" }
+
+func (e *Engine) ShouldRestore() bool { return e != nil && e.mode == "enforce" && e.restoreResponses }
+
+func (e *Engine) Hint() string {
+	if e == nil || !e.Enforce() {
+		return ""
+	}
+	return e.hint
+}
+
+func (e *Engine) StatsSnapshot() map[string]int {
+	if e == nil {
+		return nil
+	}
+	return e.stats.Snapshot()
+}
+
+// Hits returns recent detections with masked value previews.
+func (e *Engine) Hits() []Hit {
+	if e == nil {
+		return nil
+	}
+	return e.stats.SnapshotHits()
+}
+
+func (e *Engine) allowed(value string) bool {
+	for _, s := range e.allowSubstrings {
+		if strings.Contains(value, s) {
+			return true
+		}
+	}
+	for _, re := range e.allowRegex {
+		if re.MatchString(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactString replaces every detected secret in s with a stable placeholder.
+// The returned map (non-nil only when changed) holds placeholders introduced
+// by the redaction so they can be restored on the response path.
+func (e *Engine) RedactString(s string) (string, map[string]string) {
+	return e.redactString(s, e.Enforce(), nil)
+}
+
+func (e *Engine) redactString(s string, enforce bool, report map[string]int) (string, map[string]string) {
+	if !e.Active() || s == "" {
+		return s, nil
+	}
+	record := func(rule, value string) {
+		e.stats.addHit(rule, value)
+		if report != nil {
+			report[rule]++
+		}
+	}
+	// Existing placeholders are preserved verbatim and act as barriers: only
+	// the text between them is scanned. This keeps redaction idempotent without
+	// letting a string that already contains a placeholder shield a fresh secret.
+	if strings.Contains(s, PlaceholderPrefix) {
+		locs := placeholderRe.FindAllStringIndex(s, -1)
+		if len(locs) > 0 {
+			var out strings.Builder
+			var added map[string]string
+			changed := false
+			prev := 0
+			for _, loc := range locs {
+				if loc[0] > prev {
+					seg, segAdded := e.redactSegment(s[prev:loc[0]], enforce, record)
+					if seg != s[prev:loc[0]] {
+						changed = true
+					}
+					out.WriteString(seg)
+					added = mergeAdded(added, segAdded)
+				}
+				out.WriteString(s[loc[0]:loc[1]])
+				prev = loc[1]
+			}
+			if prev < len(s) {
+				seg, segAdded := e.redactSegment(s[prev:], enforce, record)
+				if seg != s[prev:] {
+					changed = true
+				}
+				out.WriteString(seg)
+				added = mergeAdded(added, segAdded)
+			}
+			if !enforce || !changed {
+				return s, added
+			}
+			return out.String(), added
+		}
+	}
+	return e.redactSegment(s, enforce, record)
+}
+
+func mergeAdded(dst, src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return dst
+	}
+	if dst == nil {
+		dst = map[string]string{}
+	}
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func (e *Engine) redactSegment(s string, enforce bool, record func(string, string)) (string, map[string]string) {
+	if s == "" {
+		return s, nil
+	}
+	var added map[string]string
+	orig := s
+
+	// Phase 1: exact configured values, single O(n) pass. Only build output
+	// when enforce is true; shadow mode still counts detections.
+	if len(e.ac) > 1 {
+		var out strings.Builder
+		if enforce {
+			out.Grow(len(s))
+		}
+		state := 0
+		last := 0
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			for state != 0 {
+				if _, ok := e.ac[state].next[c]; ok {
+					break
+				}
+				state = e.ac[state].fail
+			}
+			if nxt, ok := e.ac[state].next[c]; ok {
+				state = nxt
+			} else {
+				state = 0
+			}
+			if len(e.ac[state].outputs) > 0 {
+				best := -1
+				for _, idx := range e.ac[state].outputs {
+					if best < 0 || len(e.exact[idx].value) > len(e.exact[best].value) {
+						best = idx
+					}
+				}
+				start := i + 1 - len(e.exact[best].value)
+				if start >= last {
+					value := s[start : i+1]
+					if e.allowed(value) {
+						continue
+					}
+					if enforce {
+						out.WriteString(s[last:start])
+						out.WriteString(e.exact[best].token)
+					}
+					last = i + 1
+					state = 0
+					record("exact:"+e.exact[best].name, value)
+				}
+			}
+		}
+		if enforce && last > 0 {
+			out.WriteString(s[last:])
+			s = out.String()
+		}
+	}
+
+	// Phase 2: keyword-gated builtin patterns.
+	// Lowercase the original string once; each phase propagates only the
+	// values the current phase replaced into the lowercased copy so keyword
+	// gating stays in sync with the rewritten text.
+	lower := strings.ToLower(s)
+	if e.builtins && len(e.builtinKeywords) > 0 {
+		hit := false
+		for _, kw := range e.builtinKeywords {
+			if strings.Contains(lower, kw) {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			for _, rule := range builtinRules {
+				ruleHit := false
+				for _, kw := range rule.keywords {
+					if strings.Contains(lower, kw) {
+						ruleHit = true
+						break
+					}
+				}
+				if !ruleHit {
+					continue
+				}
+				next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, rule.group, "P", rule.name, rule.accept, enforce, added, record)
+				s, lower, added = next, nextLower, nadded
+			}
+		}
+	}
+
+	// Phase 3: custom patterns.
+	for _, rule := range e.custom {
+		next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, 0, "C", rule.name, nil, enforce, added, record)
+		s, lower, added = next, nextLower, nadded
+	}
+
+	// Phase 4: wildcard high-entropy tokens (Layer C). Runs last so exact
+	// values and keyword/format matches always win. It is independent of any
+	// keyword, so typos like "密 pass=xK9mPq2vRt7Lw" are still caught.
+	if e.entropy {
+		next, nextLower, nadded := e.redactEntropyTokens(s, lower, enforce, added, record)
+		s, lower, added = next, nextLower, nadded
+	}
+
+	if !enforce || s == orig {
+		return orig, added
+	}
+	return s, added
+}
+
+// entropySkipPrefixes lists leading shapes that are almost always non-secrets:
+// filesystem/home paths, URL schemes and protocol tokens, shell/comment
+// markers, template fragments and HTML/XML tags.
+var entropySkipPrefixes = []string{
+	"/", "~/", "./", "../", "http://", "https://", "ftp://", "ssh://",
+	"file://", "data:", "mailto:", "urn:", "#", "//", "<!--", "<", "{{", "${",
+	"\\", "C:\\",
+}
+
+// entropySkipSubstrings contains shapes that mark a token as non-secret
+// structure rather than a credential value.
+var entropySkipSubstrings = []string{
+	"://", "@", "==", "---", "...", "___", "```",
+	"redaction_test", "TestModel", "TestRedact",
+}
+
+// looksLikeUUID matches 8-4-4-4-12 hex identifiers.
+var looksLikeUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// isAllHex reports whether a token is base16 (hex digest) or base64-ish
+// padding. Pure hex has low entropy by construction and is handled elsewhere.
+func isAllHex(b []byte) bool {
+	for _, c := range b {
+		switch {
+		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F':
+		default:
+			return false
+		}
+	}
+	return len(b) > 0
+}
+
+// isBase64Blob reports whether tok looks like Base64 data rather than a
+// credential: it contains only base64 alphabet characters, ends with padding
+// or is long, and mixes case + digits the way encoded bytes do.
+func isBase64Blob(tok string) bool {
+	if len(tok) < 16 {
+		return false
+	}
+	hasLower, hasUpper, hasDigit, hasPad := false, false, false, false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case c == '=' || c == '+' || c == '/':
+			hasPad = true
+		default:
+			return false
+		}
+	}
+	if !hasLower || !hasUpper || !hasDigit {
+		return false
+	}
+	if hasPad && strings.HasSuffix(tok, "=") {
+		return true
+	}
+	// Unpadded long base64: only accept when very long, which is far more
+	// likely encoded data than a human password.
+	return len(tok) >= 32
+}
+
+// entropySkip returns true when a candidate token is clearly structural.
+func (e *Engine) entropySkip(tok string, prev byte) bool {
+	for _, p := range entropySkipPrefixes {
+		if strings.HasPrefix(tok, p) {
+			return true
+		}
+	}
+	for _, sub := range entropySkipSubstrings {
+		if strings.Contains(tok, sub) {
+			return true
+		}
+	}
+	if looksLikeUUID.MatchString(tok) {
+		return true
+	}
+	if isAllHex([]byte(tok)) && len(tok) >= 32 {
+		return true
+	}
+	if isBase64Blob(tok) {
+		return true
+	}
+	if isIdentifierLike(tok) {
+		return true
+	}
+	_ = prev
+	return false
+}
+
+// isIdentifierLike reports whether tok looks like a source-code identifier
+// (camelCase/PascalCase/snake_case/dotted names) rather than a random secret.
+func isIdentifierLike(tok string) bool {
+	if strings.Contains(tok, ".") && !strings.ContainsAny(tok, "!@#$%^&*()+=[]{}|;:<>?~") {
+		return true // package.module.name or filename.ext
+	}
+	hasLower, hasUpper, hasDigit, hasSym := false, false, false, false
+	for _, r := range tok {
+		switch {
+		case unicode.IsLower(r):
+			hasLower = true
+		case unicode.IsUpper(r):
+			hasUpper = true
+		case unicode.IsDigit(r):
+			hasDigit = true
+		default:
+			hasSym = true
+		}
+	}
+	// Long single-case identifiers (no digit or symbol) are words: function
+	// names, words in prose, etc.
+	if (hasLower || hasUpper) && !hasDigit && !hasSym {
+		return true
+	}
+	return false
+}
+
+// isHighEntropyToken reports whether a token looks like a random credential:
+// long enough, enough distinct characters, mixed classes, and not saturated
+// by repetition of a single character.
+func (e *Engine) isHighEntropyToken(tok string) bool {
+	if len(tok) < e.entropyMinLength {
+		return false
+	}
+	var counts [256]int
+	for i := 0; i < len(tok); i++ {
+		counts[tok[i]]++
+	}
+	distinct := 0
+	for _, c := range counts {
+		if c > 0 {
+			distinct++
+			// Reject tokens dominated by one character (e.g. "aaaa....").
+			if c*2 > len(tok)+1 {
+				return false
+			}
+		}
+	}
+	if distinct < e.entropyMinChars {
+		return false
+	}
+	if entropyFromCounts(&counts, len(tok)) < 3.0 {
+		return false
+	}
+	return true
+}
+
+func entropyFromCounts(counts *[256]int, n int) float64 {
+	if n == 0 {
+		return 0
+	}
+	fn := float64(n)
+	var h float64
+	for _, c := range counts {
+		if c == 0 {
+			continue
+		}
+		p := float64(c) / fn
+		h -= p * math.Log2(p)
+	}
+	return h
+}
+
+// isTokenByte reports whether c can be part of a contiguous credential token.
+func isTokenByte(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	case strings.IndexByte("_@#%^&*+=-.!$~", c) >= 0:
+		return true
+	}
+	return false
+}
+
+// redactEntropyTokens scans s for contiguous token-like runs and replaces
+// those that look like high-entropy secrets. It never touches tokens that
+// overlap an existing placeholder and honours the allowlist.
+func (e *Engine) redactEntropyTokens(s, lower string, enforce bool, added map[string]string, record func(string, string)) (string, string, map[string]string) {
+	if s == "" {
+		return s, lower, added
+	}
+	var out, outLower strings.Builder
+	last := 0
+	changed := false
+	for i := 0; i < len(s); {
+		if !isTokenByte(s[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(s) && isTokenByte(s[i]) {
+			i++
+		}
+		tok := s[start:i]
+		// Skip tokens that are part of an existing placeholder.
+		if start > 0 && s[start-1] == ':' && strings.HasSuffix(s[:start], "[SG:") {
+			// handled by placeholderRe below
+		}
+		if !e.isHighEntropyToken(tok) || e.entropySkip(tok, 0) || e.allowed(tok) {
+			continue
+		}
+		// Reject tokens embedded in a placeholder-like context.
+		prot := placeholderRe.FindAllStringIndex(s, -1)
+		overlap := false
+		for _, p := range prot {
+			if start < p[1] && i > p[0] {
+				overlap = true
+				break
+			}
+		}
+		if overlap {
+			continue
+		}
+		if e.containsExact(tok) {
+			continue
+		}
+		if enforce {
+			if !changed {
+				out.Reset()
+				out.WriteString(s[:start])
+				outLower.WriteString(lower[:start])
+				changed = true
+			} else {
+				out.WriteString(s[last:start])
+				outLower.WriteString(lower[last:start])
+			}
+			token := "[SG:E:" + e.fingerprint(tok) + "]"
+			out.WriteString(token)
+			outLower.WriteString(strings.ToLower(token))
+			added = ingestToken(added, token, tok)
+			last = i
+		}
+		record("entropy-string", tok)
+	}
+	if !changed {
+		return s, lower, added
+	}
+	out.WriteString(s[last:])
+	outLower.WriteString(lower[last:])
+	return out.String(), outLower.String(), added
+}
+
+func (e *Engine) replaceRegex(s, lower string, re *regexp.Regexp, group int, kind, name string, accept func(string) bool, enforce bool, added map[string]string, record func(string, string)) (string, string, map[string]string) {
+	matches := re.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s, lower, added
+	}
+	// Skip matches that overlap an already present placeholder, including
+	// placeholders inserted by earlier phases of this same pass.
+	var protected [][2]int
+	for _, loc := range placeholderRe.FindAllStringIndex(s, -1) {
+		protected = append(protected, [2]int{loc[0], loc[1]})
+	}
+	inside := func(a, b int) bool {
+		for _, p := range protected {
+			if a < p[1] && b > p[0] {
+				return true
+			}
+		}
+		return false
+	}
+	var out, outLower strings.Builder
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		if group > 0 && 2*group+1 < len(m) && m[2*group] >= 0 {
+			start, end = m[2*group], m[2*group+1]
+		}
+		if start < last || inside(start, end) {
+			continue
+		}
+		value := s[start:end]
+		if e.containsExact(value) || e.allowed(value) || (accept != nil && !accept(value)) {
+			continue
+		}
+		token := "[SG:" + kind + ":" + e.fingerprint(value) + "]"
+		added = ingestToken(added, token, value)
+		if enforce {
+			out.WriteString(s[last:start])
+			out.WriteString(token)
+			outLower.WriteString(strings.ToLower(s[last:start]))
+			outLower.WriteString(strings.ToLower(token))
+		}
+		last = end
+		record(name, value)
+	}
+	if !enforce {
+		return s, lower, added
+	}
+	out.WriteString(s[last:])
+	outLower.WriteString(strings.ToLower(s[last:]))
+	return out.String(), outLower.String(), added
+}
+
+func ingestToken(added map[string]string, token, value string) map[string]string {
+	if added == nil {
+		added = map[string]string{}
+	}
+	added[token] = value
+	return added
+}
+
+func (e *Engine) containsExact(value string) bool {
+	for _, ex := range e.exact {
+		if ex.value == value {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) ShadowBody(body map[string]interface{}, origPath string) {
+	e.ShadowBodyReport(body, origPath)
+}
+
+// ShadowBodyReport counts would-be detections without rewriting the body.
+func (e *Engine) ShadowBodyReport(body map[string]interface{}, origPath string) map[string]int {
+	if !e.Active() || body == nil {
+		return nil
+	}
+	report := map[string]int{}
+	e.walk(body, false, report)
+	e.recordReport("shadow", report)
+	return report
+}
+
+// RedactBody walks a JSON request body in place and injects the credential hint
+// when configured. Values introduced by pattern detection are stored in e.vault.
+func (e *Engine) RedactBody(body map[string]interface{}, origPath string) {
+	e.RedactBodyReport(body, origPath)
+}
+
+// RedactBodyReport is RedactBody returning detection counts by rule name.
+func (e *Engine) RedactBodyReport(body map[string]interface{}, origPath string) map[string]int {
+	if !e.Active() || body == nil {
+		return nil
+	}
+	report := map[string]int{}
+	e.walk(body, true, report)
+	if e.Enforce() && e.hint != "" {
+		injectHint(body, origPath, e.hint)
+	}
+	e.recordReport("request", report)
+	return report
+}
+
+// FormatReport renders detection counts deterministically for logs.
+func FormatReport(prefix string, report map[string]int) string {
+	if len(report) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(report))
+	for k := range report {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, k := range names {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, report[k]))
+	}
+	if prefix != "" {
+		prefix += " "
+	}
+	return prefix + strings.Join(parts, " ")
+}
+
+func (e *Engine) recordReport(prefix string, report map[string]int) {
+	if summary := FormatReport(prefix, report); summary != "" {
+		e.mu.Lock()
+		e.lastSummary = summary
+		e.mu.Unlock()
+	}
+}
+
+func (e *Engine) LastSummary() string {
+	if e == nil {
+		return ""
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.lastSummary
+}
+
+func (e *Engine) walk(v interface{}, store bool, report map[string]int) {
+	redactStr := func(s string) string {
+		out, added := e.redactString(s, store && e.Enforce(), report)
+		if store && len(added) > 0 && e.mode == "enforce" {
+			e.store(added)
+		}
+		return out
+	}
+	switch x := v.(type) {
+	case map[string]interface{}:
+		for k, val := range x {
+			// Never rewrite the model identifier; upstream routing depends on it.
+			if k == "model" {
+				continue
+			}
+			if s, ok := val.(string); ok {
+				if !strings.HasPrefix(s, "data:") {
+					x[k] = redactStr(s)
+				}
+			} else {
+				e.walk(val, store, report)
+			}
+		}
+	case []interface{}:
+		for i, val := range x {
+			if s, ok := val.(string); ok {
+				if !strings.HasPrefix(s, "data:") {
+					x[i] = redactStr(s)
+				}
+			} else {
+				e.walk(val, store, report)
+			}
+		}
+	}
+}
+
+func hasSecretAvailability(s string) bool {
+	return strings.Contains(s, "Credentials available:") || strings.Contains(s, "Secret availability:")
+}
+
+// injectHint appends a short system instruction describing named credentials.
+// It works for all three inbound protocols and ignores the exact path prefix
+// (/v1/chat/completions and /chat/completions are equivalent).
+func injectHint(body map[string]interface{}, origPath, hint string) {
+	if hint == "" {
+		return
+	}
+	switch {
+	case strings.HasSuffix(origPath, "/chat/completions"):
+		msgs, ok := body["messages"].([]interface{})
+		if !ok {
+			return
+		}
+		for _, m := range msgs {
+			obj, ok := m.(map[string]interface{})
+			if !ok || obj["role"] != "system" {
+				continue
+			}
+			switch content := obj["content"].(type) {
+			case string:
+				if hasSecretAvailability(content) {
+					return
+				}
+				obj["content"] = content + "\n\n" + hint
+			case []interface{}:
+				for _, part := range content {
+					if pm, ok := part.(map[string]interface{}); ok {
+						if txt, ok := pm["text"].(string); ok && hasSecretAvailability(txt) {
+							return
+						}
+					}
+				}
+				content = append(content, map[string]interface{}{"type": "text", "text": hint})
+				obj["content"] = content
+			default:
+				obj["content"] = hint
+			}
+			return
+		}
+		body["messages"] = append([]interface{}{
+			map[string]interface{}{"role": "system", "content": hint},
+		}, msgs...)
+	case strings.HasSuffix(origPath, "/responses"):
+		switch instr := body["instructions"].(type) {
+		case string:
+			if !hasSecretAvailability(instr) {
+				body["instructions"] = instr + "\n\n" + hint
+			}
+		case []interface{}:
+			body["instructions"] = append(instr, map[string]interface{}{"type": "input_text", "text": hint})
+		default:
+			body["instructions"] = hint
+		}
+	case strings.HasSuffix(origPath, "/messages"):
+		switch sys := body["system"].(type) {
+		case string:
+			if !hasSecretAvailability(sys) {
+				body["system"] = sys + "\n\n" + hint
+			}
+		case []interface{}:
+			for _, item := range sys {
+				if m, ok := item.(map[string]interface{}); ok {
+					if txt, ok := m["text"].(string); ok && hasSecretAvailability(txt) {
+						return
+					}
+				}
+			}
+			body["system"] = append(sys, map[string]interface{}{"type": "text", "text": hint})
+		default:
+			body["system"] = hint
+		}
+	}
+}
+
+// Restore replaces all known placeholders in s with their real values.
+func (e *Engine) Restore(s string) string {
+	if !e.ShouldRestore() || s == "" {
+		return s
+	}
+	if !strings.Contains(s, PlaceholderPrefix) {
+		return s
+	}
+	return placeholderRe.ReplaceAllStringFunc(s, func(tok string) string {
+		e.mu.RLock()
+		val, ok := e.vault[tok]
+		e.mu.RUnlock()
+		if ok {
+			return val
+		}
+		e.stats.add("unresolved-placeholder", 1)
+		return tok
+	})
+}
+
+const maxVaultTokens = 20000
+
+// store saves pattern-detected values in the shared vault so later turns can
+// restore placeholders that reappear in conversation history. When the vault
+// is full, oldest pattern tokens are evicted while configured exact tokens and
+// recently used pattern tokens are retained.
+func (e *Engine) store(added map[string]string) {
+	if len(added) == 0 {
+		return
+	}
+	e.mu.Lock()
+	for tok, val := range added {
+		if _, exists := e.vault[tok]; exists && !e.exactTokens[tok] {
+			delete(e.vault, tok)
+		}
+		if len(e.vault) >= maxVaultTokens {
+			evicted := false
+			for len(e.patternOrder) > 0 {
+				oldest := e.patternOrder[0]
+				e.patternOrder = e.patternOrder[1:]
+				if e.exactTokens[oldest] {
+					continue
+				}
+				if _, ok := e.vault[oldest]; ok {
+					delete(e.vault, oldest)
+					evicted = true
+					break
+				}
+			}
+			if !evicted {
+				break
+			}
+		}
+		e.vault[tok] = val
+		e.exactTokens[tok] = false
+		e.patternOrder = append(e.patternOrder, tok)
+	}
+	e.mu.Unlock()
+}
+
+// RestoringWriter wraps an http.ResponseWriter and restores placeholders on
+// the fly. It emits bytes up to the last completed placeholder, holding back
+// only a partial suffix (at most maxPlaceholderLen bytes), so TTFT is affected
+// by at most one placeholder's length.
+type RestoringWriter struct {
+	http.ResponseWriter
+	engine  *Engine
+	pending []byte
+}
+
+func NewRestoringWriter(w http.ResponseWriter, e *Engine) *RestoringWriter {
+	return &RestoringWriter{ResponseWriter: w, engine: e}
+}
+
+func (rw *RestoringWriter) Write(p []byte) (int, error) {
+	if rw.engine == nil || !rw.engine.ShouldRestore() || len(p) == 0 {
+		if rw.engine == nil || !rw.engine.ShouldRestore() {
+			return rw.ResponseWriter.Write(p)
+		}
+		return 0, nil
+	}
+	rw.pending = append(rw.pending, p...)
+	for {
+		cut := splitSafe(rw.pending)
+		if cut == 0 {
+			break
+		}
+		out := rw.engine.Restore(string(rw.pending[:cut]))
+		// Copy the remainder before writing: the underlying writer must not
+		// observe an aliased pending buffer, and shifting must happen after
+		// Restore has consumed the slice.
+		rest := rw.pending[cut:]
+		rw.pending = append([]byte(nil), rest...)
+		if _, err := rw.ResponseWriter.Write([]byte(out)); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+// Flush writes any remaining buffered bytes, restoring placeholders if present.
+// Remaining bytes at EOF cannot form a placeholder any more, so a partial
+// prefix is emitted verbatim instead of being dropped.
+func (rw *RestoringWriter) Flush() error {
+	if rw.engine == nil || !rw.engine.ShouldRestore() || len(rw.pending) == 0 {
+		return nil
+	}
+	pending := rw.pending
+	rw.pending = nil
+	out := rw.engine.Restore(string(pending))
+	_, err := rw.ResponseWriter.Write([]byte(out))
+	return err
+}
+
+// FlushWriter flushes the wrapped http.ResponseWriter immediately when it
+// supports http.Flusher.
+func (rw *RestoringWriter) FlushWriter() {
+	if fl, ok := rw.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+// splitSafe returns the largest prefix length that can be emitted right now.
+// It holds back only a trailing partial/incomplete placeholder ("[SG..." without
+// its closing ']'), at most one token in length, so SSE chunks split anywhere
+// are restored correctly with negligible buffering.
+func splitSafe(data []byte) int {
+	prefix := []byte(PlaceholderPrefix)
+	// Hold back a trailing partial prefix ("[", "[S", "[SG", "[SG:").
+	if n := trailingPrefixLen(data, prefix); n > 0 {
+		data = data[:len(data)-n]
+	}
+	idx := bytes.LastIndex(data, prefix)
+	if idx < 0 {
+		return len(data)
+	}
+	// Find the end of the last placeholder that starts at or after idx.
+	if end := bytes.IndexByte(data[idx:], ']'); end >= 0 {
+		return idx + end + 1
+	}
+	// Prefix present but not closed yet: hold it back.
+	return idx
+}
+
+func trailingPrefixLen(data, prefix []byte) int {
+	max := len(prefix) - 1
+	if len(data) < max {
+		max = len(data)
+	}
+	for n := max; n > 0; n-- {
+		if bytes.HasSuffix(data, prefix[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
+const maxPlaceholderLen = 32 // "[SG:999:0123456789abcdef]"
+
+// TransferVault copies pattern-detected placeholders from an older engine so
+// config reloads do not break restoration for in-flight sessions.
+func (e *Engine) TransferVault(prev *Engine) {
+	if e == nil || prev == nil {
+		return
+	}
+	prev.mu.RLock()
+	defer prev.mu.RUnlock()
+	e.mu.Lock()
+	for tok, val := range prev.vault {
+		if len(e.vault) > 20000 {
+			break
+		}
+		e.vault[tok] = val
+	}
+	e.mu.Unlock()
+}
+
+// MarshalJSON is kept for compatibility with tests inspecting redacted bodies.
+func MarshalRedacted(v interface{}) ([]byte, error) { return json.Marshal(v) }

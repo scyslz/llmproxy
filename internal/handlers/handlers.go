@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -242,6 +243,20 @@ func (m *Manager) HandleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, 200, cfg.ToSettings())
 }
 
+// redactionPatch is the nested redaction object accepted by the settings PUT.
+// Pointers distinguish "not supplied" from an explicit false/empty value.
+type redactionPatch struct {
+	Mode                *string                    `json:"mode"`
+	IncludeProviderKeys *bool                      `json:"includeProviderKeys"`
+	BuiltinPatterns     *bool                      `json:"builtinPatterns"`
+	EntropyDetection    *bool                      `json:"entropyDetection"`
+	EntropyMinLength    *int                       `json:"entropyMinLength"`
+	EntropyMinChars     *int                       `json:"entropyMinChars"`
+	InjectHint          *bool                      `json:"injectHint"`
+	RestoreResponses    *bool                      `json:"restoreResponses"`
+	Patterns            *[]domain.RedactionPattern `json:"patterns"`
+}
+
 func (m *Manager) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		EnableVirtualKey *bool     `json:"enableVirtualKey"`
@@ -253,6 +268,12 @@ func (m *Manager) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		MaxRequestLogs   *int      `json:"maxRequestLogs"`
 		MaxRequestBodyMB *int      `json:"maxRequestBodyMB"`
 		AllowedIps       *[]string `json:"allowedIps"`
+		// Redaction settings. redactionMode/secretValues/redactionAllowlist are
+		// the legacy flat keys; the nested redaction object is preferred.
+		RedactionMode  *string                  `json:"redactionMode"`
+		SecretValues   *[]domain.RedactionValue `json:"secretValues"`
+		RedactionAllow *[]string                `json:"redactionAllowlist"`
+		Redaction      *redactionPatch          `json:"redaction"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "Invalid request body"})
@@ -303,6 +324,88 @@ func (m *Manager) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if body.AllowedIps != nil {
 			c.AllowedIPs = normalizedIPs
 		}
+		if body.RedactionMode != nil {
+			mode := strings.ToLower(strings.TrimSpace(*body.RedactionMode))
+			if mode == "off" || mode == "shadow" || mode == "enforce" {
+				c.Redaction.Mode = mode
+			}
+		}
+		if body.SecretValues != nil {
+			// Literal values are write-only: GET /api/settings only returns
+			// names/env. If the UI submits a row with the same name and no new
+			// value/env, keep the stored secret instead of erasing it.
+			previous := map[string]domain.RedactionValue{}
+			for _, v := range c.Redaction.Values {
+				if v.Name != "" {
+					previous[v.Name] = v
+				}
+			}
+			values := make([]domain.RedactionValue, 0, len(*body.SecretValues))
+			for _, v := range *body.SecretValues {
+				name := strings.TrimSpace(v.Name)
+				val := strings.TrimSpace(v.Value)
+				env := strings.TrimSpace(v.Env)
+				if val == "" && env == "" {
+					if old, ok := previous[name]; ok {
+						values = append(values, old)
+					}
+					continue
+				}
+				values = append(values, domain.RedactionValue{Name: name, Value: val, Env: env})
+			}
+			c.Redaction.Values = values
+		}
+		if body.RedactionAllow != nil {
+			c.Redaction.Allowlist = *body.RedactionAllow
+		}
+		if rp := body.Redaction; rp != nil {
+			if rp.Mode != nil {
+				mode := strings.ToLower(strings.TrimSpace(*rp.Mode))
+				if mode == "off" || mode == "shadow" || mode == "enforce" {
+					c.Redaction.Mode = mode
+				}
+			}
+			if rp.IncludeProviderKeys != nil {
+				c.Redaction.IncludeProviderKeys = *rp.IncludeProviderKeys
+			}
+			if rp.BuiltinPatterns != nil {
+				v := *rp.BuiltinPatterns
+				c.Redaction.BuiltinPatterns = &v
+			}
+			if rp.EntropyDetection != nil {
+				v := *rp.EntropyDetection
+				c.Redaction.EntropyDetection = &v
+			}
+			if rp.EntropyMinLength != nil && *rp.EntropyMinLength >= 8 {
+				c.Redaction.EntropyMinLength = *rp.EntropyMinLength
+			}
+			if rp.EntropyMinChars != nil && *rp.EntropyMinChars >= 2 {
+				c.Redaction.EntropyMinChars = *rp.EntropyMinChars
+			}
+			if rp.InjectHint != nil {
+				v := *rp.InjectHint
+				c.Redaction.InjectHint = &v
+			}
+			if rp.RestoreResponses != nil {
+				v := *rp.RestoreResponses
+				c.Redaction.RestoreResponses = &v
+			}
+			if rp.Patterns != nil {
+				patterns := make([]domain.RedactionPattern, 0, len(*rp.Patterns))
+				for _, p := range *rp.Patterns {
+					name := strings.TrimSpace(p.Name)
+					pat := strings.TrimSpace(p.Pattern)
+					if name == "" || pat == "" {
+						continue
+					}
+					if _, err := regexp.Compile(pat); err != nil {
+						continue
+					}
+					patterns = append(patterns, domain.RedactionPattern{Name: name, Pattern: pat})
+				}
+				c.Redaction.Patterns = patterns
+			}
+		}
 	}); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
@@ -313,6 +416,35 @@ func (m *Manager) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	m.Log.Log(logging.LevelInfo, "Settings updated: enableVirtualKey="+btoa(cfg.EnableVirtualKey)+", enableAdminAuth="+btoa(cfg.EnableAdminAuth)+", logDetail="+cfg.LogDetail+", logBody="+btoa(cfg.LogBody)+", maxLogSizeMB="+itoa(cfg.MaxLogSizeMB)+", maxRequestLogs="+itoa(cfg.MaxRequestLogs)+", maxRequestBodyMB="+itoa(cfg.MaxRequestBodyMB)+", allowedIps="+itoa(len(cfg.AllowedIPs)), "system", "")
 	writeJSON(w, 200, cfg.ToSettings())
+}
+
+// redactionSummary logs a short, value-free summary of the redaction engine
+// for the dashboard: mode, configured names, and current rule hit counts.
+func (m *Manager) HandleRedactionStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]string{"error": "Method not allowed"})
+		return
+	}
+	cfg := m.Cfg.Get()
+	out := map[string]interface{}{
+		"mode":                cfg.Redaction.Mode,
+		"configured":          len(cfg.Redaction.Values),
+		"includeProviderKeys": cfg.Redaction.IncludeProviderKeys,
+		"builtinPatterns":     cfg.Redaction.BuiltinPatterns == nil || *cfg.Redaction.BuiltinPatterns,
+		"entropyDetection":    cfg.Redaction.EntropyDetection != nil && *cfg.Redaction.EntropyDetection,
+		"entropyMinLength":    cfg.Redaction.EntropyLength(),
+		"entropyMinChars":     cfg.Redaction.EntropyChars(),
+		"injectHint":          cfg.Redaction.InjectHint == nil || *cfg.Redaction.InjectHint,
+		"restoreResponses":    cfg.Redaction.RestoreResponses == nil || *cfg.Redaction.RestoreResponses,
+	}
+	if m.ProxyApp != nil && m.ProxyApp.Redact != nil {
+		if e := m.ProxyApp.Redact.Current(); e != nil {
+			out["stats"] = e.StatsSnapshot()
+			out["hits"] = e.Hits()
+			out["lastSummary"] = e.LastSummary()
+		}
+	}
+	writeJSON(w, 200, out)
 }
 
 // --- Keys ---

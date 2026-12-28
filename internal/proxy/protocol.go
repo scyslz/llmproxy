@@ -12,6 +12,7 @@ import (
 	"llmproxy/internal/convert"
 	"llmproxy/internal/domain"
 	"llmproxy/internal/logging"
+	"llmproxy/internal/redact"
 )
 
 const (
@@ -239,6 +240,12 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 	}
 	w.WriteHeader(res.StatusCode)
 
+	rw := redact.NewRestoringWriter(w, h.redact)
+	defer func() {
+		_ = rw.Flush()
+		rw.FlushWriter()
+	}()
+
 	stream := isStream(res)
 	if h.logDetail != "off" {
 		h.proxyLog(a, logging.LevelInfo, "[API Proxy Complete] Status "+itoa(res.StatusCode)+" ("+spanMs(h.start)+") -> "+p.Name+" [converted "+inbound+"->"+target+"]")
@@ -261,7 +268,8 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 		upstreamModel = extractModelJSON(body)
 		prompt, completion, cached = convertUsageToProxy(usage)
 		h.upstreamModel = upstreamModel
-		_, _ = w.Write(out)
+		_, _ = rw.Write(out)
+		_ = rw.Flush()
 		a.logRequest(h, p.Name, resModel, res.StatusCode, prompt, completion, cached, prompt+completion, false, "")
 		return
 	}
@@ -303,13 +311,11 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 			}
 		}
 		for _, c := range transpileSSEEvent(st, dataJSON) {
-			if _, werr := w.Write([]byte(c)); werr != nil {
+			if _, werr := rw.Write([]byte(c)); werr != nil {
 				errMsg = "client closed connection"
 				break
 			}
-			if fl, ok := w.(http.Flusher); ok {
-				fl.Flush()
-			}
+			rw.FlushWriter()
 		}
 		if err != nil {
 			break
@@ -318,22 +324,21 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 	res.Body.Close()
 
 	finalChunks := st.finalizeUpstream()
-	st.writeChatChunks(w, finalChunks)
+	st.writeChatChunks(rw, finalChunks)
 	switch st.inbound {
 	case protoResponses:
-		st.writeResponsesEvents(w, convert.FinalizeChatCompletionsStreamToResponses(st.chatToResponses))
+		st.writeResponsesEvents(rw, convert.FinalizeChatCompletionsStreamToResponses(st.chatToResponses))
 	case protoClaude:
 		for _, ev := range st.chatToClaude.Finalize() {
 			if b, e := json.Marshal(ev); e == nil {
-				_, _ = w.Write([]byte("event: " + ev.Type + "\ndata: " + string(b) + "\n\n"))
+				_, _ = rw.Write([]byte("event: " + ev.Type + "\ndata: " + string(b) + "\n\n"))
 			}
 		}
 	default:
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		_, _ = rw.Write([]byte("data: [DONE]\n\n"))
 	}
-	if fl, ok := w.(http.Flusher); ok {
-		fl.Flush()
-	}
+	_ = rw.Flush()
+	rw.FlushWriter()
 	usage := st.usage()
 	prompt, completion, cached = convertUsageToProxy(usage)
 	h.upstreamModel = upstreamModel
