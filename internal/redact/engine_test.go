@@ -735,14 +735,34 @@ func TestCustomPatternGroupAndJSONKeys(t *testing.T) {
 	}
 }
 
-func TestOpenAICompatibleSKKeys(t *testing.T) {
-	e := enforceConfig(nil, nil)
+func TestSKKeysAreConfigDriven(t *testing.T) {
+	// Built-in detectors no longer special-case sk- keys; they are provided
+	// via redaction.patterns so users can merge/tune them.
+	builtinOnly := enforceConfig(nil, nil)
+	for _, s := range []string{"sk-1234567890abcdef", "sk-proj-abcdefghijklmnopqrstuvwxyz012345", "sk-ant-abcdefghijklmnopqrstuvwxyz012345"} {
+		if out, _ := builtinOnly.RedactString(s); out != s {
+			t.Errorf("builtin unexpectedly masked sk- key: %q -> %q", s, out)
+		}
+	}
+
+	tr := true
+	e := New(domain.Redaction{
+		Mode:            "enforce",
+		BuiltinPatterns: &tr,
+		Patterns: []domain.RedactionPattern{
+			{
+				Name:    "sk-keys",
+				Pattern: `\bsk-(?:ant-|proj-|svcacct-|or-v1-)?(?:[a-z_-]*[0-9A-Z_][A-Za-z0-9_-]{8,}|[a-z_-]{8,}[0-9A-Z_][A-Za-z0-9_-]*)\b`,
+			},
+		},
+	}, nil)
 	positives := []string{
-		"sk-1234567890abcdef",                         // 16-char legacy key
-		"sk-1234567890abcdef1234567890abcdef",         // 32-char key
-		"sk-proj-abcdefghijklmnopqrstuvwxyz012345",    // project key
-		"sk-svcacct-abcdefghijklmnopqrstuvwxyz012345", // service account key
-		"sk-or-v1-0123456789abcdef0123456789abcdef",   // OpenRouter key
+		"sk-1234567890abcdef",
+		"sk-1234567890abcdef1234567890abcdef",
+		"sk-proj-abcdefghijklmnopqrstuvwxyz012345",
+		"sk-svcacct-abcdefghijklmnopqrstuvwxyz012345",
+		"sk-or-v1-0123456789abcdef0123456789abcdef",
+		"sk-ant-abcdefghijklmnopqrstuvwxyz012345",
 	}
 	for _, s := range positives {
 		out, _ := e.RedactString(s)
@@ -751,9 +771,9 @@ func TestOpenAICompatibleSKKeys(t *testing.T) {
 		}
 	}
 	negatives := []string{
-		"task-manager", "disk-usage", "risk-assessment", // sk- inside ordinary words
-		"my-key",              // no sk- prefix
-		"sk-image-generation", // lowercase phrase, not a key
+		"task-manager", "disk-usage", "risk-assessment",
+		"my-key",
+		"sk-image-generation",
 		"sk-learn-basics",
 	}
 	for _, s := range negatives {

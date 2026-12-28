@@ -86,5 +86,21 @@
       ],
       "createdAt": "2026-08-17T00:00:00.000Z"
     }
-  ]
+  ],
+  "redaction": {
+    "mode": "enforce",
+    "includeProviderKeys": true,
+    "builtinPatterns": true,
+    "entropyDetection": false,
+    "entropyMinLength": 8,
+    "entropyMinChars": 4,
+    "injectHint": true,
+    "restoreResponses": true,
+    "patterns": [
+      {
+        "name": "sk-keys",
+        "pattern": "\\bsk-(?:ant-|proj-|svcacct-|or-v1-)?(?:[a-z_-]*[0-9A-Z_][A-Za-z0-9_-]{8,}|[a-z_-]{8,}[0-9A-Z_][A-Za-z0-9_-]*)\\b"
+      }
+    ]
+  }
 }

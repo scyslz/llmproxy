@@ -48,22 +48,6 @@ type builtinRule struct {
 	accept func(string) bool
 }
 
-// looksLikeSKKey filters sk-* matches that are ordinary lowercase phrases
-// (e.g. "sk-image-generation") rather than API keys. Real keys mix cases,
-// digits or underscores; a hyphenated all-lowercase word is not a key.
-func looksLikeSKKey(v string) bool {
-	body := strings.TrimPrefix(v, "sk-")
-	for _, p := range []string{"proj-", "svcacct-", "or-v1-"} {
-		body = strings.TrimPrefix(body, p)
-	}
-	for _, r := range body {
-		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
-			return true
-		}
-	}
-	return false
-}
-
 // looksLikeCredentialValue is the sanity check for relaxed context rules:
 // long enough and not a plain word or pure number.
 func looksLikeCredentialValue(v string) bool {
@@ -85,8 +69,6 @@ var builtinRules = []builtinRule{
 	{name: "aws-access-key", keywords: []string{"akia", "asia"}, re: regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{name: "github-token", keywords: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,255}|github_pat_[A-Za-z0-9_]{22,255})\b`)},
 	{name: "gitlab-pat", keywords: []string{"glpat-"}, re: regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
-	{name: "anthropic-key", keywords: []string{"sk-ant-"}, re: regexp.MustCompile(`\bsk-ant-[A-Za-z0-9_-]{12,}\b`)},
-	{name: "openai-key", keywords: []string{"sk-"}, re: regexp.MustCompile(`\bsk-(?:proj-|svcacct-|or-v1-)?[A-Za-z0-9_-]{16,}\b`), accept: looksLikeSKKey},
 	{name: "slack-token", keywords: []string{"xox"}, re: regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`)},
 	{name: "stripe-key", keywords: []string{"sk_live", "sk_test", "rk_live", "rk_test"}, re: regexp.MustCompile(`\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b`)},
 	{name: "gcp-api-key", keywords: []string{"aiza"}, re: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
