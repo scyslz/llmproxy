@@ -171,9 +171,27 @@ type RedactionValue struct {
 }
 
 // RedactionPattern is an additional custom detection regex.
+//
+// Pattern defaults to "text" scope: it is applied to every string value sent to
+// the model (messages, tool arguments, tool outputs, ...). JSON object keys are
+// never rewritten by default, because renaming keys corrupts structured data
+// and tool arguments.
+//
+// Optional prefixes select the scope:
+//
+//	json:<re>  applies to JSON string values only (same as text, excluding keys)
+//	text:<re>  applies to all text values (default)
+//	key:<re>   applies to JSON object keys only, e.g. key:(?i)^pass(wd|phrase)$
+//
+// Group optionally selects a capture group to replace instead of the whole
+// match, so surrounding context (e.g. Chinese text around an ASCII token) is
+// preserved.
 type RedactionPattern struct {
 	Name    string `json:"name"`
 	Pattern string `json:"pattern"`
+	// Group is the 1-based capture group whose text is replaced; 0 replaces
+	// the whole match. Only used when the expression actually has the group.
+	Group int `json:"group,omitempty"`
 }
 
 // Redaction configures reversible secret redaction for outbound LLM requests.
@@ -277,7 +295,7 @@ func (r Redaction) normalized() Redaction {
 		out.Values = append(out.Values, RedactionValue{Name: name, Env: v.Env})
 	}
 	for _, p := range r.Patterns {
-		out.Patterns = append(out.Patterns, RedactionPattern{Name: p.Name})
+		out.Patterns = append(out.Patterns, RedactionPattern{Name: p.Name, Pattern: p.Pattern, Group: p.Group})
 	}
 	out.Allowlist = append([]string(nil), r.Allowlist...)
 	return out

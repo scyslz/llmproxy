@@ -131,6 +131,8 @@ export interface RedactionValue {
 export interface RedactionPattern {
   name: string;
   pattern?: string;
+  /** 1-based capture group to replace; 0 or omitted replaces the whole match. */
+  group?: number;
 }
 
 export interface RedactionSettings {

@@ -138,6 +138,7 @@ export default function SecuritySettings({
   const [redactionInjectHint, setRedactionInjectHint] = useState(true);
   const [redactionRestore, setRedactionRestore] = useState(true);
   const [redactionAllowlistText, setRedactionAllowlistText] = useState("");
+  const [redactionPatterns, setRedactionPatterns] = useState<{ name: string; pattern: string; group: string }[]>([]);
   const [redactionSaving, setRedactionSaving] = useState(false);
   const [redactionStats, setRedactionStats] = useState<Record<string, number>>({});
   const [redactionHits, setRedactionHits] = useState<{ rule: string; preview: string; length: number }[]>([]);
@@ -159,6 +160,15 @@ export default function SecuritySettings({
         : []
     );
     setRedactionAllowlistText(Array.isArray(r.allowlist) ? r.allowlist.join("\n") : "");
+    setRedactionPatterns(
+      Array.isArray(r.patterns)
+        ? r.patterns.map((p: any) => ({
+            name: p.name || "",
+            pattern: p.pattern || "",
+            group: p.group ? String(p.group) : "",
+          }))
+        : []
+    );
   };
 
   const fetchRedactionStatus = async () => {
@@ -269,6 +279,13 @@ export default function SecuritySettings({
             entropyMinChars: redactionEntropyMinChars,
             injectHint: redactionInjectHint,
             restoreResponses: redactionRestore,
+            patterns: redactionPatterns
+              .map((p) => ({
+                name: p.name.trim(),
+                pattern: p.pattern.trim(),
+                group: p.group.trim() === "" ? 0 : Math.max(0, Math.floor(Number(p.group))),
+              }))
+              .filter((p) => p.name !== "" && p.pattern !== ""),
           },
           secretValues: values,
           redactionAllowlist: parseLines(redactionAllowlistText),
@@ -873,6 +890,88 @@ export default function SecuritySettings({
               <p className="text-[11px] text-neutral-500 leading-relaxed">
                 Leave the value blank to keep a stored one; use Remove to delete the row.
               </p>
+            </div>
+
+            {/* Custom regex patterns */}
+            <div className="space-y-2 pt-1 border-t border-neutral-100">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-neutral-800">Custom regex patterns</div>
+                <div className="text-[11px] text-neutral-500 leading-relaxed">
+                  Go RE2 regular expressions. Matched text is replaced with a placeholder and restored in responses.
+                  JSON keys are never rewritten; only values (including JSON inside tool arguments) are masked.
+                  Capture group (optional) replaces only that group, keeping surrounding text.
+                </div>
+              </div>
+              {redactionPatterns.length === 0 && (
+                <div className="rounded-xl border border-dashed border-neutral-200 bg-neutral-50 px-3 py-3 text-[11px] text-neutral-500 text-center">
+                  No custom patterns. Example: name <code className="font-mono text-neutral-700">cjk-token</code>{" "}
+                  pattern <code className="font-mono text-neutral-700">…([A-Za-z0-9]{"{4,}"})</code> — see the API docs for details.
+                </div>
+              )}
+              {redactionPatterns.map((p, idx) => (
+                <div key={idx} className="rounded-xl border border-neutral-200 bg-neutral-50/60 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-neutral-600">Pattern #{idx + 1}</span>
+                    <button
+                      type="button"
+                      onClick={() => setRedactionPatterns(redactionPatterns.filter((_, i) => i !== idx))}
+                      className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 bg-white px-2 py-1 text-[11px] font-semibold text-neutral-500 hover:text-red-600 hover:border-red-200 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-[1fr_4rem] gap-2">
+                    <label className="block text-[11px] text-neutral-500">
+                      Name
+                      <input
+                        placeholder="e.g. cjk-token"
+                        value={p.name}
+                        onChange={(e) => {
+                          const next = [...redactionPatterns];
+                          next[idx] = { ...next[idx], name: e.target.value };
+                          setRedactionPatterns(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                    <label className="block text-[11px] text-neutral-500">
+                      Group
+                      <input
+                        placeholder="0"
+                        inputMode="numeric"
+                        value={p.group}
+                        onChange={(e) => {
+                          const next = [...redactionPatterns];
+                          next[idx] = { ...next[idx], group: e.target.value };
+                          setRedactionPatterns(next);
+                        }}
+                        className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                      />
+                    </label>
+                  </div>
+                  <label className="block text-[11px] text-neutral-500">
+                    Pattern (RE2)
+                    <input
+                      placeholder="e.g. [A-Za-z0-9_]{6,}"
+                      value={p.pattern}
+                      onChange={(e) => {
+                        const next = [...redactionPatterns];
+                        next[idx] = { ...next[idx], pattern: e.target.value };
+                        setRedactionPatterns(next);
+                      }}
+                      className="mt-1 h-9 w-full rounded-lg border border-neutral-250 bg-white px-2.5 text-xs font-mono text-neutral-800 outline-none focus:border-neutral-400"
+                    />
+                  </label>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() => setRedactionPatterns([...redactionPatterns, { name: "", pattern: "", group: "" }])}
+                className="w-full h-9 rounded-xl border border-dashed border-neutral-300 bg-white text-xs font-semibold text-neutral-700 hover:border-neutral-400 hover:bg-neutral-50 cursor-pointer"
+              >
+                ＋ Add pattern
+              </button>
             </div>
 
             {/* Toggles */}

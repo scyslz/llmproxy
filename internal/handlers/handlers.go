@@ -401,7 +401,11 @@ func (m *Manager) HandleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 					if _, err := regexp.Compile(pat); err != nil {
 						continue
 					}
-					patterns = append(patterns, domain.RedactionPattern{Name: name, Pattern: pat})
+					group := p.Group
+					if group < 0 {
+						group = 0
+					}
+					patterns = append(patterns, domain.RedactionPattern{Name: name, Pattern: pat, Group: group})
 				}
 				c.Redaction.Patterns = patterns
 			}

@@ -413,8 +413,34 @@ func TestHandleUpdateSettingsRedactionNestedAndLegacy(t *testing.T) {
 	if r.Mode != "enforce" || !r.IncludeProviderKeys || r.BuiltinPatterns == nil || *r.BuiltinPatterns || r.InjectHint == nil || *r.InjectHint || r.RestoreResponses == nil || *r.RestoreResponses {
 		t.Fatalf("nested toggles wrong: %+v", r)
 	}
-	if len(r.Patterns) != 1 || r.Patterns[0].Name != "good" {
+	if len(r.Patterns) != 1 || r.Patterns[0].Name != "good" || r.Patterns[0].Pattern != "XYZ-[0-9]+" {
 		t.Fatalf("invalid pattern was not filtered: %+v", r.Patterns)
+	}
+}
+
+func TestHandleUpdateSettingsRedactionPatternsGroupRoundTrip(t *testing.T) {
+	m := newTestManager(t)
+	w := putJSON(m, "/api/settings", `{"redaction":{"patterns":[{"name":"cjk","pattern":"\\p{Han}[ \\t]*([A-Za-z0-9_]{4,})","group":1}]}}`, m.HandleUpdateSettings)
+	if w.Code != 200 {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	w2, req := doGet(m, "/api/settings")
+	m.HandleGetSettings(w2, req)
+	if w2.Code != 200 {
+		t.Fatalf("GET status = %d", w2.Code)
+	}
+	var settings map[string]any
+	if err := json.Unmarshal(w2.Body.Bytes(), &settings); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	red, _ := settings["redaction"].(map[string]any)
+	patterns, _ := red["patterns"].([]any)
+	if len(patterns) != 1 {
+		t.Fatalf("patterns missing from settings: %s", w2.Body.String())
+	}
+	p0, _ := patterns[0].(map[string]any)
+	if p0["pattern"] != `\p{Han}[ \t]*([A-Za-z0-9_]{4,})` || p0["group"] != float64(1) {
+		t.Fatalf("pattern not round-tripped: %+v", p0)
 	}
 }
 

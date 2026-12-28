@@ -125,6 +125,8 @@ type exactEntry struct {
 type customRule struct {
 	name string
 	re   *regexp.Regexp
+	// group > 0 replaces only that capture group; 0 replaces the whole match.
+	group int
 }
 
 // acNode is one node of a compact Aho-Corasick automaton for exact secrets.
@@ -305,8 +307,12 @@ func New(cfg domain.Redaction, providerKeys map[string]string) *Engine {
 		if p.Name == "" || p.Pattern == "" {
 			continue
 		}
-		if re, err := regexp.Compile(p.Pattern); err == nil {
-			e.custom = append(e.custom, customRule{name: p.Name, re: re})
+		group := p.Group
+		if group < 0 {
+			group = 0
+		}
+		if re, err := regexp.Compile(strings.TrimSpace(p.Pattern)); err == nil {
+			e.custom = append(e.custom, customRule{name: p.Name, re: re, group: group})
 		}
 	}
 	for _, s := range cfg.Allowlist {
@@ -654,9 +660,10 @@ func (e *Engine) redactSegment(s string, enforce bool, record func(string, strin
 		}
 	}
 
-	// Phase 3: custom patterns.
+	// Phase 3: custom patterns. Group selects the capture group to replace,
+	// so surrounding context (and JSON keys in structured payloads) is kept.
 	for _, rule := range e.custom {
-		next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, 0, "C", rule.name, nil, enforce, added, record)
+		next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, rule.group, "C", rule.name, nil, enforce, added, record)
 		s, lower, added = next, nextLower, nadded
 	}
 
@@ -1166,13 +1173,41 @@ var structuralObjectFields = map[string]bool{
 //   - has "role": chat message (skip role, name, tool_call_id, ...)
 //   - has "type": typed content/tool/call record (skip type, name, id, ...)
 //   - has "arguments" or "input": tool call/definition (skip name, id, ...)
+//
+// Strings that contain a JSON object/array (for example tool-call
+// `arguments`) are redacted structurally: only JSON values are rewritten and
+// keys are preserved, so arbitrary regex/entropy rules can never rename keys.
 func (e *Engine) walk(v interface{}, store bool, report map[string]int) {
+	e.walkChanged(v, store, report)
+}
+
+// walkChanged is walk returning whether anything was rewritten.
+func (e *Engine) walkChanged(v interface{}, store bool, report map[string]int) bool {
+	changed := false
 	redactStr := func(s string) string {
 		out, added := e.redactString(s, store && e.Enforce(), report)
 		if store && len(added) > 0 && e.mode == "enforce" {
 			e.store(added)
 		}
+		if out != s {
+			changed = true
+		}
 		return out
+	}
+	walkString := func(s string) string {
+		if strings.HasPrefix(s, "data:") {
+			return s
+		}
+		if out, jsonChanged, ok := e.redactEmbeddedJSON(s, store, report); ok {
+			if jsonChanged {
+				changed = true
+			}
+			return out
+		}
+		// Embedded JSON may itself appear inside a longer text (tool output
+		// with prose around a JSON payload): rewrite each balanced {...} / [...]
+		// span structurally, then run plain-text rules on the remaining parts.
+		return e.redactTextWithEmbeddedJSON(s, store, report, &changed, redactStr)
 	}
 	switch x := v.(type) {
 	case map[string]interface{}:
@@ -1189,24 +1224,129 @@ func (e *Engine) walk(v interface{}, store bool, report map[string]int) {
 				continue
 			}
 			if s, ok := val.(string); ok {
-				if !strings.HasPrefix(s, "data:") {
-					x[k] = redactStr(s)
-				}
-			} else {
-				e.walk(val, store, report)
+				x[k] = walkString(s)
+			} else if e.walkChanged(val, store, report) {
+				changed = true
 			}
 		}
 	case []interface{}:
 		for i, val := range x {
 			if s, ok := val.(string); ok {
-				if !strings.HasPrefix(s, "data:") {
-					x[i] = redactStr(s)
-				}
-			} else {
-				e.walk(val, store, report)
+				x[i] = walkString(s)
+			} else if e.walkChanged(val, store, report) {
+				changed = true
 			}
 		}
 	}
+	return changed
+}
+
+// redactTextWithEmbeddedJSON splits s into plain-text chunks and balanced JSON
+// object/array spans, redacting JSON structurally (keys preserved) and plain
+// chunks with the ordinary text rules. If no valid JSON span exists it simply
+// redacts the whole string as text.
+func (e *Engine) redactTextWithEmbeddedJSON(s string, store bool, report map[string]int, changed *bool, redactStr func(string) string) string {
+	var out strings.Builder
+	last := 0
+	found := false
+	for i := 0; i < len(s); i++ {
+		if s[i] != '{' && s[i] != '[' {
+			continue
+		}
+		end := matchingJSONEnd(s, i)
+		if end < 0 {
+			continue
+		}
+		candidate := s[i:end]
+		var parsed interface{}
+		if err := json.Unmarshal([]byte(candidate), &parsed); err != nil {
+			continue
+		}
+		found = true
+		if i > last {
+			out.WriteString(redactStr(s[last:i]))
+		}
+		if e.walkChanged(parsed, store, report) {
+			var buf bytes.Buffer
+			enc := json.NewEncoder(&buf)
+			enc.SetEscapeHTML(false)
+			if err := enc.Encode(parsed); err == nil {
+				out.WriteString(strings.TrimRight(buf.String(), "\n"))
+				*changed = true
+			} else {
+				out.WriteString(candidate)
+			}
+		} else {
+			out.WriteString(candidate)
+		}
+		last = end
+		i = end - 1
+	}
+	if !found {
+		return redactStr(s)
+	}
+	if last < len(s) {
+		out.WriteString(redactStr(s[last:]))
+	}
+	return out.String()
+}
+
+// matchingJSONEnd returns the index just past the JSON value that starts at
+// start, balancing braces/brackets and respecting quoted strings, or -1.
+func matchingJSONEnd(s string, start int) int {
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+// redactEmbeddedJSON detects a string that is itself a JSON object or array and
+// redacts it structurally, preserving every object key. ok is false when s is
+// not valid JSON (the caller then treats it as plain text).
+func (e *Engine) redactEmbeddedJSON(s string, store bool, report map[string]int) (out string, changed bool, ok bool) {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 2 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return s, false, false
+	}
+	var parsed interface{}
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return s, false, false
+	}
+	changed = e.walkChanged(parsed, store, report)
+	if !changed {
+		return s, false, true
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(parsed); err != nil {
+		return s, false, true
+	}
+	return strings.TrimRight(buf.String(), "\n"), true, true
 }
 
 func hasSecretAvailability(s string) bool {

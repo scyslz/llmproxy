@@ -663,3 +663,74 @@ func TestEntropySkipsWordsAndIdentifiers(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomPatternGroupAndJSONKeys(t *testing.T) {
+	tr := true
+	e := New(domain.Redaction{
+		Mode:            "enforce",
+		BuiltinPatterns: &tr,
+		Patterns: []domain.RedactionPattern{
+			// Group=1 replaces only the ASCII token after a Han character,
+			// keeping the Chinese text and trailing text intact.
+			{Name: "cjk-token", Pattern: `\p{Han}[ \t]*([A-Za-z0-9_]{4,})`, Group: 1},
+			{Name: "any-token", Pattern: `[A-Za-z0-9_]{4,}`},
+		},
+	}, nil)
+
+	// JSON object keys must never be rewritten, including in nested JSON.
+	body := map[string]interface{}{
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "你好啊 abcggf234mjjj 结束"},
+			map[string]interface{}{"role": "assistant", "content": nil, "tool_calls": []interface{}{
+				map[string]interface{}{"id": "call_1", "type": "function", "function": map[string]interface{}{
+					"name":      "write_file",
+					"arguments": `{"path":"/home/user/.env","content":"DB_PASSWORD=S3cr3tP4ssw0rd!","keep":"x"}`,
+				}},
+			}},
+			map[string]interface{}{"role": "tool", "tool_call_id": "call_1", "content": `result: {"alpha":"beta","nested":{"gamma":"delta"}} end`},
+		},
+	}
+	e.RedactBody(body, "/v1/chat/completions")
+	msgs := body["messages"].([]interface{})
+	var userMsg, assistantMsg, toolMsg map[string]interface{}
+	for _, m := range msgs {
+		mm := m.(map[string]interface{})
+		switch mm["role"] {
+		case "user":
+			userMsg = mm
+		case "assistant":
+			assistantMsg = mm
+		case "tool":
+			toolMsg = mm
+		}
+	}
+	userText := userMsg["content"].(string)
+	if strings.Contains(userText, "abcggf234mjjj") {
+		t.Fatalf("user token not redacted: %q", userText)
+	}
+	if !strings.HasPrefix(userText, "你好啊 ") || !strings.HasSuffix(userText, " 结束") {
+		t.Fatalf("group replacement lost context: %q", userText)
+	}
+	args := assistantMsg["tool_calls"].([]interface{})[0].(map[string]interface{})["function"].(map[string]interface{})["arguments"].(string)
+	var parsed map[string]interface{}
+	if err := json.Unmarshal([]byte(args), &parsed); err != nil {
+		t.Fatalf("arguments is no longer valid JSON: %q: %v", args, err)
+	}
+	for _, wantKey := range []string{"path", "content", "keep"} {
+		if _, ok := parsed[wantKey]; !ok {
+			t.Fatalf("JSON key %q was rewritten: %s", wantKey, args)
+		}
+	}
+	if !strings.Contains(args, "SG_C_") {
+		t.Fatalf("arguments value not redacted: %s", args)
+	}
+	toolText := toolMsg["content"].(string)
+	for _, wantKey := range []string{`"alpha"`, `"nested"`, `"gamma"`} {
+		if !strings.Contains(toolText, wantKey) {
+			t.Fatalf("embedded JSON key %s was rewritten: %s", wantKey, toolText)
+		}
+	}
+	if !strings.Contains(toolText, "SG_C_") {
+		t.Fatalf("embedded JSON value not redacted: %s", toolText)
+	}
+}
