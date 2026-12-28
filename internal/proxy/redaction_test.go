@@ -47,10 +47,8 @@ func TestRedactionNonStreamRoundTrip(t *testing.T) {
 		for _, m := range upstreamBody["messages"].([]any) {
 			obj, _ := m.(map[string]any)
 			if obj["role"] == "user" {
-				if txt, _ := obj["content"].(string); strings.Contains(txt, "[SG:") {
-					start := strings.Index(txt, "[SG:")
-					end := strings.Index(txt[start:], "]")
-					seenPlaceholder = txt[start : start+end+1]
+				if txt, _ := obj["content"].(string); strings.Contains(txt, "SG_") {
+					seenPlaceholder = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`).FindString(txt)
 				}
 			}
 		}
@@ -87,7 +85,7 @@ func TestRedactionNonStreamRoundTrip(t *testing.T) {
 				sawHint = true
 			}
 		}
-		if txt, _ := obj["content"].(string); strings.Contains(txt, "[SG:") && !strings.Contains(txt, secret) {
+		if txt, _ := obj["content"].(string); regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`).MatchString(txt) && !strings.Contains(txt, secret) {
 			sawRedacted = true
 		}
 	}
@@ -103,7 +101,7 @@ func TestRedactionStreamAcrossChunks(t *testing.T) {
 	var placeholder string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		if loc := regexp.MustCompile(`\[SG:[A-Za-z0-9]+:[0-9a-f]{12}\]`).FindString(string(raw)); loc != "" {
+		if loc := regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`).FindString(string(raw)); loc != "" {
 			placeholder = loc
 		}
 		if strings.Contains(string(raw), secret) {
@@ -111,7 +109,7 @@ func TestRedactionStreamAcrossChunks(t *testing.T) {
 		}
 		if placeholder == "" {
 			t.Errorf("no placeholder in upstream request: %s", raw)
-			placeholder = "[SG:missing]"
+			placeholder = "SG_P_000000000000_a******z"
 		}
 		// Split the placeholder across three SSE chunks at arbitrary byte offsets.
 		mid := len(placeholder) / 2
@@ -145,7 +143,7 @@ func TestRedactionStreamAcrossChunks(t *testing.T) {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
 	out := rec.Body.String()
-	if strings.Contains(out, "[SG:") {
+	if strings.Contains(out, "SG_") {
 		t.Fatalf("placeholder leaked to client: %s", out)
 	}
 	if !strings.Contains(out, secret) {

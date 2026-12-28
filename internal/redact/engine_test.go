@@ -166,7 +166,7 @@ func TestEnvValueResolved(t *testing.T) {
 	if strings.Contains(out, "ghp_envsecret0123456789abcdefghijklmnop") {
 		t.Fatalf("env secret leaked: %s", out)
 	}
-	if !strings.Contains(out, "[SG:") {
+	if !strings.Contains(out, "SG_") {
 		t.Fatalf("env secret not redacted: %s", out)
 	}
 }
@@ -225,13 +225,13 @@ func TestRestoringWriterFlushPartialPrefix(t *testing.T) {
 	e := enforceConfig([]domain.RedactionValue{{Name: "K", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
 	var buf bytes.Buffer
 	rw := NewRestoringWriter(&testWriter{&buf}, e)
-	if _, err := rw.Write([]byte("ends with partial [SG:0:ab")); err != nil {
+	if _, err := rw.Write([]byte("ends with partial SG_P_0_0123456789ab_a****")); err != nil {
 		t.Fatal(err)
 	}
 	if err := rw.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	if buf.String() != "ends with partial [SG:0:ab" {
+	if buf.String() != "ends with partial SG_P_0_0123456789ab_a****" {
 		t.Fatalf("flush dropped partial prefix: %q", buf.String())
 	}
 }
@@ -309,7 +309,7 @@ func TestEntropyDetectsUnlabelledSecrets(t *testing.T) {
 		if out == s {
 			t.Errorf("missed high-entropy secret: %q", s)
 		}
-		if !strings.Contains(out, "[SG:E:") {
+		if !strings.Contains(out, "SG_E_") {
 			t.Errorf("expected entropy placeholder for %q, got %q", s, out)
 		}
 	}
@@ -451,7 +451,7 @@ func TestBearerTokenAlwaysMasked(t *testing.T) {
 		if strings.Contains(out, "Bearer gateway-short-token") || strings.Contains(out, "Bearer xK9mPq2vRt") {
 			t.Errorf("bearer value leaked: %s", out)
 		}
-		if strings.Contains(out, "Bearer [SG:") || strings.Contains(out, "Basic [SG:") || strings.Contains(out, "Token [SG:") {
+		if strings.Contains(out, "Bearer SG_") || strings.Contains(out, "Basic SG_") || strings.Contains(out, "Token SG_") {
 			t.Errorf("scheme pair not fully masked: %s", out)
 		}
 	}
@@ -474,7 +474,38 @@ func TestAssignmentDoesNotSpanNewlines(t *testing.T) {
 		t.Errorf("unexpected cross-line redaction: %q", out)
 	}
 	// Same structure in one line still matches.
-	if out, _ := e.RedactString("authorization: required_groups"); !strings.Contains(out, "[SG:") {
+	if out, _ := e.RedactString("authorization: [SG:P:3f771b597670]"); !strings.Contains(out, "SG_") {
 		t.Errorf("same-line assignment missed: %q", out)
+	}
+}
+
+func TestPlaceholderDeterministicAndStrict(t *testing.T) {
+	const secret = "[SG:P:53247a240ea9]"
+	e1 := enforceConfig([]domain.RedactionValue{{Name: "K", Value: secret}}, nil)
+	e2 := enforceConfig([]domain.RedactionValue{{Name: "K", Value: secret}}, nil)
+	out1, _ := e1.RedactString("value=" + secret)
+	out2, _ := e2.RedactString("value=" + secret)
+	if out1 != out2 {
+		t.Fatalf("placeholder not deterministic across engines: %q vs %q", out1, out2)
+	}
+	if !placeholderRe.MatchString(out1) {
+		t.Fatalf("placeholder does not match strict format: %q", out1)
+	}
+	if !strings.HasPrefix(out1, "value=SG_P_0_") || !strings.HasSuffix(out1, "_a******j") {
+		t.Fatalf("unexpected placeholder format: %q", out1)
+	}
+	if got := e1.Restore(out1); got != "value="+secret {
+		t.Fatalf("restore mismatch: %q", got)
+	}
+	real := []string{
+		"SG_E_1234567890ab_a******j",
+		"SG_E_*****1",
+		"SG_FOO_1234567890ab_a******z",
+		"SG_P_0_0123456789AB_a******z",
+	}
+	for _, s := range real {
+		if got := e1.Restore(s); got != s {
+			t.Errorf("real string was altered: %q -> %q", s, got)
+		}
 	}
 }

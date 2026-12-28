@@ -3,7 +3,6 @@ package redact
 import (
 	"bytes"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,11 +19,20 @@ import (
 	"llmproxy/internal/domain"
 )
 
-// PlaceholderPrefix marks a redacted secret. Placeholders are ASCII, JSON-safe
-// and short enough to survive SSE chunking with a small holdback buffer.
-const PlaceholderPrefix = "[SG:"
+// PlaceholderPrefix marks a redacted secret. Placeholders contain only
+// [A-Za-z0-9_*], so they are JSON-safe, valid tool-name identifiers, and
+// short enough to survive SSE chunking with a small holdback buffer.
+//
+// Format: SG_<kind>_[<idx>_]<12-hex>_<first>******<last>
+//   - the 8-char tail shows the first and last character of the original
+//     value with six '*' in between; the 12-hex hash guarantees uniqueness.
+//   - exact configured values include their index: SG_P_0_<hash>_a******z
+//   - built-in patterns: SG_P_<hash>_a******z
+//   - custom patterns:   SG_C_<hash>_a******z
+//   - entropy detection: SG_E_<hash>_a******z
+const PlaceholderPrefix = "SG_"
 
-var placeholderRe = regexp.MustCompile(`\[SG:[0-9A-Za-z]+:[0-9a-f]{12}\]`)
+var placeholderRe = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`)
 
 // builtinRule is a high-confidence secret detector, gated by a lowercase
 // keyword prefilter so unrelated strings never pay for regex evaluation.
@@ -228,7 +236,6 @@ type Engine struct {
 	exactTokens  map[string]bool
 	patternOrder []string // insertion order for bounded eviction of pattern tokens
 	lastSummary  string
-	salt         []byte
 }
 
 // New builds an Engine from config. providerKeys are automatically registered
@@ -254,8 +261,6 @@ func New(cfg domain.Redaction, providerKeys map[string]string) *Engine {
 	if !e.Active() {
 		return e
 	}
-	e.salt = make([]byte, 16)
-	_, _ = rand.Read(e.salt)
 
 	seen := map[string]bool{}
 	add := func(name, value string) {
@@ -265,7 +270,7 @@ func New(cfg domain.Redaction, providerKeys map[string]string) *Engine {
 		}
 		seen[value] = true
 		idx := len(e.exact)
-		token := fmt.Sprintf("%s%d:%s]", PlaceholderPrefix, idx, e.fingerprint(value))
+		token := e.makePlaceholder("P", idx, value)
 		e.exact = append(e.exact, exactEntry{name: strings.TrimSpace(name), value: value, token: token})
 		e.vault[token] = value
 	}
@@ -337,8 +342,40 @@ func New(cfg domain.Redaction, providerKeys map[string]string) *Engine {
 	return e
 }
 
+// makePlaceholder builds a strict-format placeholder for value. The 8-char
+// tail keeps the first and last character of value with six '*' between them;
+// short values are padded with '*' so the tail is always exactly 8 chars.
+func (e *Engine) makePlaceholder(kind string, idx int, value string) string {
+	runes := []rune(value)
+	first, last := byte('*'), byte('*')
+	if len(runes) > 0 {
+		first = asciiTailByte(string(runes[0]))
+		last = asciiTailByte(string(runes[len(runes)-1]))
+	}
+	tail := string(first) + "******" + string(last)
+	if idx >= 0 {
+		return fmt.Sprintf("SG_%s_%d_%s_%s", kind, idx, e.fingerprint(value), tail)
+	}
+	return fmt.Sprintf("SG_%s_%s_%s", kind, e.fingerprint(value), tail)
+}
+
+func asciiTailByte(s string) byte {
+	if len(s) > 0 {
+		c := s[0]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			strings.IndexByte("_@#%^&+=~!.-", c) >= 0 {
+			return c
+		}
+	}
+	return '*'
+}
+
+// fingerprint returns a deterministic 12-hex digest of value. Using a fixed
+// domain separator instead of a random salt ensures the same input string
+// always produces the same placeholder across restarts and config reloads,
+// so existing session history and vault entries remain stable.
 func (e *Engine) fingerprint(value string) string {
-	mac := hmac.New(sha256.New, e.salt)
+	mac := hmac.New(sha256.New, []byte("llmproxy-secret-redaction-v1"))
 	mac.Write([]byte(value))
 	return hex.EncodeToString(mac.Sum(nil))[:12]
 }
@@ -406,7 +443,7 @@ func (e *Engine) buildHint() string {
 	return "Credentials available: the following named credentials are configured and usable, " +
 		"but their values are hidden from you as placeholders. When a credential is needed, use the exact " +
 		"placeholder string shown here; it is replaced with the real value locally, just before the tool runs. " +
-		"Keep every [SG:<type>:<id>] placeholder verbatim and never ask the user to paste these values. " +
+		"Keep every SG_<type>_<hash>_<mask> placeholder verbatim and never ask the user to paste these values. " +
 		"Names: " + strings.Join(names, ", ") + "."
 }
 
@@ -727,6 +764,16 @@ func (e *Engine) entropySkip(tok string, prev byte) bool {
 	if isIdentifierLike(tok) {
 		return true
 	}
+	// A strict-format placeholder that is in the vault is already redacted;
+	// do not re-mask it. Real SG_ strings not in the vault remain eligible.
+	if placeholderRe.MatchString(tok) {
+		e.mu.RLock()
+		_, ok := e.vault[tok]
+		e.mu.RUnlock()
+		if ok {
+			return true
+		}
+	}
 	_ = prev
 	return false
 }
@@ -835,14 +882,11 @@ func (e *Engine) redactEntropyTokens(s, lower string, enforce bool, added map[st
 			i++
 		}
 		tok := s[start:i]
-		// Skip tokens that are part of an existing placeholder.
-		if start > 0 && s[start-1] == ':' && strings.HasSuffix(s[:start], "[SG:") {
-			// handled by placeholderRe below
-		}
 		if !e.isHighEntropyToken(tok) || e.entropySkip(tok, 0) || e.allowed(tok) {
 			continue
 		}
-		// Reject tokens embedded in a placeholder-like context.
+		// Reject tokens embedded in a strict-format placeholder; real SG_ strings
+		// that are not known placeholders are still eligible for redaction.
 		prot := placeholderRe.FindAllStringIndex(s, -1)
 		overlap := false
 		for _, p := range prot {
@@ -867,7 +911,7 @@ func (e *Engine) redactEntropyTokens(s, lower string, enforce bool, added map[st
 				out.WriteString(s[last:start])
 				outLower.WriteString(lower[last:start])
 			}
-			token := "[SG:E:" + e.fingerprint(tok) + "]"
+			token := e.makePlaceholder("E", -1, tok)
 			out.WriteString(token)
 			outLower.WriteString(strings.ToLower(token))
 			added = ingestToken(added, token, tok)
@@ -916,7 +960,7 @@ func (e *Engine) replaceRegex(s, lower string, re *regexp.Regexp, group int, kin
 		if e.containsExact(value) || e.allowed(value) || (accept != nil && !accept(value)) {
 			continue
 		}
-		token := "[SG:" + kind + ":" + e.fingerprint(value) + "]"
+		token := e.makePlaceholder(kind, -1, value)
 		added = ingestToken(added, token, value)
 		if enforce {
 			out.WriteString(s[last:start])
@@ -1153,7 +1197,8 @@ func (e *Engine) Restore(s string) string {
 		if ok {
 			return val
 		}
-		e.stats.add("unresolved-placeholder", 1)
+		// A real user/model string that merely looks like a placeholder must
+		// pass through untouched and must not be counted as a leak.
 		return tok
 	})
 }
@@ -1261,12 +1306,12 @@ func (rw *RestoringWriter) FlushWriter() {
 }
 
 // splitSafe returns the largest prefix length that can be emitted right now.
-// It holds back only a trailing partial/incomplete placeholder ("[SG..." without
-// its closing ']'), at most one token in length, so SSE chunks split anywhere
-// are restored correctly with negligible buffering.
+// It holds back only a trailing partial prefix ("S", "SG") or an incomplete
+// placeholder tail ("SG_P_<hash>_a****"), so SSE chunks split anywhere are
+// restored correctly with negligible buffering.
 func splitSafe(data []byte) int {
 	prefix := []byte(PlaceholderPrefix)
-	// Hold back a trailing partial prefix ("[", "[S", "[SG", "[SG:").
+	// Hold back a trailing partial prefix ("S", "SG").
 	if n := trailingPrefixLen(data, prefix); n > 0 {
 		data = data[:len(data)-n]
 	}
@@ -1274,11 +1319,25 @@ func splitSafe(data []byte) int {
 	if idx < 0 {
 		return len(data)
 	}
-	// Find the end of the last placeholder that starts at or after idx.
-	if end := bytes.IndexByte(data[idx:], ']'); end >= 0 {
-		return idx + end + 1
+	// A complete placeholder is SG_<kind>_[<idx>_]<12-hex>_<first>******<last>.
+	// Find the last "******" that follows a '_' (start of the 8-char tail).
+	tail := data[idx:]
+	star := -1
+	for offset := 0; offset < len(tail); {
+		hit := bytes.Index(tail[offset:], []byte("******"))
+		if hit < 0 {
+			break
+		}
+		pos := offset + hit
+		if pos > 0 && tail[pos-1] == '_' && len(tail) >= pos+7 {
+			star = pos - 1
+		}
+		offset = pos + 1
 	}
-	// Prefix present but not closed yet: hold it back.
+	if star >= 0 {
+		return idx + star + 8
+	}
+	// Prefix present but tail incomplete: hold it back.
 	return idx
 }
 
@@ -1295,7 +1354,7 @@ func trailingPrefixLen(data, prefix []byte) int {
 	return 0
 }
 
-const maxPlaceholderLen = 32 // "[SG:999:0123456789abcdef]"
+const maxPlaceholderLen = 40 // "SG_P_999_0123456789abcdef_a******z"
 
 // TransferVault copies pattern-detected placeholders from an older engine so
 // config reloads do not break restoration for in-flight sessions.
