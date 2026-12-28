@@ -567,7 +567,7 @@ func TestWalkProtectsToolNamesAndSchemas(t *testing.T) {
 				},
 			},
 		},
-		"tool_choice": map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "paseo_send_agent_prompt"}},
+		"tool_choice":          map[string]interface{}{"type": "function", "function": map[string]interface{}{"name": "paseo_send_agent_prompt"}},
 		"previous_response_id": "resp_abc12345",
 		"messages": []interface{}{
 			map[string]interface{}{"role": "user", "content": "你好啊 abcggf234mjjj, password S3cr3tP4ssw0rd!"},
@@ -732,5 +732,33 @@ func TestCustomPatternGroupAndJSONKeys(t *testing.T) {
 	}
 	if !strings.Contains(toolText, "SG_C_") {
 		t.Fatalf("embedded JSON value not redacted: %s", toolText)
+	}
+}
+
+func TestOpenAICompatibleSKKeys(t *testing.T) {
+	e := enforceConfig(nil, nil)
+	positives := []string{
+		"sk-1234567890abcdef",                         // 16-char legacy key
+		"sk-1234567890abcdef1234567890abcdef",         // 32-char key
+		"sk-proj-abcdefghijklmnopqrstuvwxyz012345",    // project key
+		"sk-svcacct-abcdefghijklmnopqrstuvwxyz012345", // service account key
+		"sk-or-v1-0123456789abcdef0123456789abcdef",   // OpenRouter key
+	}
+	for _, s := range positives {
+		out, _ := e.RedactString(s)
+		if out == s || strings.Contains(out, s) {
+			t.Errorf("sk- key not masked: %q -> %q", s, out)
+		}
+	}
+	negatives := []string{
+		"task-manager", "disk-usage", "risk-assessment", // sk- inside ordinary words
+		"my-key",              // no sk- prefix
+		"sk-image-generation", // lowercase phrase, not a key
+		"sk-learn-basics",
+	}
+	for _, s := range negatives {
+		if out, _ := e.RedactString(s); out != s {
+			t.Errorf("false positive for %q -> %q", s, out)
+		}
 	}
 }
