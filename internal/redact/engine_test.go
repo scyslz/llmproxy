@@ -479,6 +479,26 @@ func TestAssignmentDoesNotSpanNewlines(t *testing.T) {
 	}
 }
 
+func TestSplitSafeHandlesCompletePlaceholders(t *testing.T) {
+	full := "SG_P_0_0123456789ab_a******j"
+	if got := splitSafe([]byte("x " + full + " tail")); got != len("x "+full+" tail") {
+		t.Fatalf("splitSafe dropped text after complete placeholder: %d", got)
+	}
+	if got := splitSafe([]byte("x " + full[:len(full)-3])); got != 2 {
+		t.Fatalf("splitSafe emitted incomplete placeholder: %d", got)
+	}
+	allStar := "SG_P_0_0123456789ab_********"
+	if got := splitSafe([]byte(allStar + " tail")); got != len(allStar+" tail") {
+		t.Fatalf("splitSafe dropped text after all-star placeholder: %d", got)
+	}
+	if got := splitSafe([]byte("hello SG_FOO world")); got != len("hello SG_FOO world") {
+		t.Fatalf("splitSafe held literal SG_FOO text: %d", got)
+	}
+	if got := splitSafe([]byte("hello SG_E_012")); got != len("hello ") {
+		t.Fatalf("splitSafe emitted incomplete SG_E prefix: %d", got)
+	}
+}
+
 func TestPlaceholderDeterministicAndStrict(t *testing.T) {
 	const secret = "SuperSecretValue123!"
 	e1 := enforceConfig([]domain.RedactionValue{{Name: "K", Value: secret}}, nil)

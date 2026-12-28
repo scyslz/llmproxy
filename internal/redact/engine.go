@@ -1312,33 +1312,153 @@ func (rw *RestoringWriter) FlushWriter() {
 func splitSafe(data []byte) int {
 	prefix := []byte(PlaceholderPrefix)
 	// Hold back a trailing partial prefix ("S", "SG").
+	held := len(data)
 	if n := trailingPrefixLen(data, prefix); n > 0 {
 		data = data[:len(data)-n]
+		held -= n
 	}
-	idx := bytes.LastIndex(data, prefix)
-	if idx < 0 {
-		return len(data)
-	}
-	// A complete placeholder is SG_<kind>_[<idx>_]<12-hex>_<first>******<last>.
-	// Find the last "******" that follows a '_' (start of the 8-char tail).
-	tail := data[idx:]
-	star := -1
-	for offset := 0; offset < len(tail); {
-		hit := bytes.Index(tail[offset:], []byte("******"))
-		if hit < 0 {
+	// Scan every "SG_" occurrence from left to right and remember the bytes
+	// that are safe to emit. A placeholder always starts with SG_<kind>_ and
+	// ends with its 8-char mask tail, so the first occurrence that does not
+	// (yet) form a strict placeholder marks the safe boundary.
+	pos := 0
+	safe := 0
+	for {
+		idx := bytes.Index(data[pos:], prefix)
+		if idx < 0 {
+			// No further candidate prefix in the remaining bytes: all of it
+			// is safe, except the trailing partial prefix handled above.
+			safe = len(data)
 			break
 		}
-		pos := offset + hit
-		if pos > 0 && tail[pos-1] == '_' && len(tail) >= pos+7 {
-			star = pos - 1
+		start := pos + idx
+		if start > safe {
+			safe = start
 		}
-		offset = pos + 1
+		tok := strictPlaceholderAt(data[start:])
+		if tok > 0 {
+			safe = start + tok
+			pos = safe
+			continue
+		}
+		// Not a complete placeholder. If the remainder could still become one
+		// with more chunks, hold it back; otherwise treat "SG_" as literal
+		// text (e.g. the model discussing the placeholder format) and keep
+		// emitting the rest of the response.
+		if maybePlaceholderPrefix(string(data[start:])) {
+			break
+		}
+		pos = start + len(prefix)
 	}
-	if star >= 0 {
-		return idx + star + 8
+	if held < safe {
+		safe = held
 	}
-	// Prefix present but tail incomplete: hold it back.
-	return idx
+	return safe
+}
+
+// strictPlaceholderAt returns the length of the strict placeholder starting
+// at the beginning of b, or 0 if b does not start with a complete one.
+func strictPlaceholderAt(b []byte) int {
+	loc := placeholderRe.FindIndex(b)
+	if loc == nil || loc[0] != 0 {
+		return 0
+	}
+	return loc[1]
+}
+
+const tailAllowedChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@#%^&+=~!.*-"
+
+func isTailChar(c byte) bool { return strings.IndexByte(tailAllowedChars, c) >= 0 }
+
+// maybePlaceholderPrefix reports whether s could be the beginning of a strict
+// placeholder. It is used by splitSafe to decide whether a trailing "SG_..."
+// segment must be buffered or can be emitted as literal text.
+func maybePlaceholderPrefix(s string) bool {
+	if s == "" || s == "S" || s == "SG" || s == "SG_" {
+		return true
+	}
+	if len(s) < 3 || s[:3] != "SG_" {
+		return false
+	}
+	rest := s[3:]
+	switch rest[0] {
+	case 'C', 'E':
+		rest = rest[1:]
+		if rest == "" {
+			return true
+		}
+		if rest[0] != '_' {
+			return false
+		}
+		return isHexTailPrefix(rest[1:])
+	case 'P':
+		rest = rest[1:]
+		if rest == "" {
+			return true
+		}
+		if rest[0] == '_' {
+			r := rest[1:]
+			return isHexTailPrefix(r) || isIdxTailPrefix(r)
+		}
+		if rest[0] >= '0' && rest[0] <= '9' {
+			return isIdxTailPrefix(rest)
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func isIdxTailPrefix(s string) bool {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 {
+		return false
+	}
+	if i == len(s) {
+		return true
+	}
+	if s[i] != '_' {
+		return false
+	}
+	return isHexTailPrefix(s[i+1:])
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+}
+
+func isHexTailPrefix(s string) bool {
+	i := 0
+	for i < len(s) && i < 12 && isHexDigit(s[i]) {
+		i++
+	}
+	if i == 12 {
+		if i == len(s) {
+			return true
+		}
+		if s[12] != '_' {
+			return false
+		}
+		tail := s[13:]
+		if len(tail) > 8 {
+			return false
+		}
+		for j := 0; j < len(tail); j++ {
+			if j == 0 || j == 7 {
+				if !isTailChar(tail[j]) {
+					return false
+				}
+			} else if tail[j] != '*' {
+				return false
+			}
+		}
+		return true
+	}
+	// Fewer than 12 hex chars: only valid if the string ended there.
+	return i == len(s)
 }
 
 func trailingPrefixLen(data, prefix []byte) int {
