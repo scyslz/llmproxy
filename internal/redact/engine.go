@@ -32,7 +32,7 @@ import (
 //   - entropy detection: SG_E_<hash>_a******z
 const PlaceholderPrefix = "SG_"
 
-var placeholderRe = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`)
+var placeholderRe = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.*-]\*{6}[A-Za-z0-9_@#%^&+=~!.*-]`)
 
 // builtinRule is a high-confidence secret detector, gated by a lowercase
 // keyword prefilter so unrelated strings never pay for regex evaluation.

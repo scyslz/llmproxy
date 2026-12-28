@@ -480,7 +480,7 @@ func TestAssignmentDoesNotSpanNewlines(t *testing.T) {
 }
 
 func TestPlaceholderDeterministicAndStrict(t *testing.T) {
-	const secret = "[SG:P:53247a240ea9]"
+	const secret = "SuperSecretValue123!"
 	e1 := enforceConfig([]domain.RedactionValue{{Name: "K", Value: secret}}, nil)
 	e2 := enforceConfig([]domain.RedactionValue{{Name: "K", Value: secret}}, nil)
 	out1, _ := e1.RedactString("value=" + secret)
@@ -491,17 +491,26 @@ func TestPlaceholderDeterministicAndStrict(t *testing.T) {
 	if !placeholderRe.MatchString(out1) {
 		t.Fatalf("placeholder does not match strict format: %q", out1)
 	}
-	if !strings.HasPrefix(out1, "value=SG_P_0_") || !strings.HasSuffix(out1, "_a******j") {
+	if !strings.HasPrefix(out1, "value=SG_P_0_") || !strings.HasSuffix(out1, "_S******!") {
 		t.Fatalf("unexpected placeholder format: %q", out1)
 	}
 	if got := e1.Restore(out1); got != "value="+secret {
 		t.Fatalf("restore mismatch: %q", got)
 	}
+	// Bracket/quote-delimited secrets have no admissible first/last ASCII
+	// character: the 8-char tail falls back to all stars.
+	const brackets = "[SG:P:53247a240ea9]"
+	eb := enforceConfig([]domain.RedactionValue{{Name: "B", Value: brackets}}, nil)
+	bout, _ := eb.RedactString("v=" + brackets)
+	if !placeholderRe.MatchString(bout) || !strings.HasSuffix(bout, "_********") {
+		t.Fatalf("bracket secret tail not fully masked: %q", bout)
+	}
 	real := []string{
-		"SG_E_1234567890ab_a******j",
+		"SG_E_1234567890ab_********",
 		"SG_E_*****1",
-		"SG_FOO_1234567890ab_a******z",
-		"SG_P_0_0123456789AB_a******z",
+		"SG_FOO_1234567890ab_********",
+		"SG_P_0_0123456789AB_********",
+		"SG_P_0_0123456789ab_********",
 	}
 	for _, s := range real {
 		if got := e1.Restore(s); got != s {

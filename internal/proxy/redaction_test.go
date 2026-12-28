@@ -48,7 +48,7 @@ func TestRedactionNonStreamRoundTrip(t *testing.T) {
 			obj, _ := m.(map[string]any)
 			if obj["role"] == "user" {
 				if txt, _ := obj["content"].(string); strings.Contains(txt, "SG_") {
-					seenPlaceholder = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`).FindString(txt)
+					seenPlaceholder = regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.*-]\*{6}[A-Za-z0-9_@#%^&+=~!.*-]`).FindString(txt)
 				}
 			}
 		}
@@ -85,7 +85,7 @@ func TestRedactionNonStreamRoundTrip(t *testing.T) {
 				sawHint = true
 			}
 		}
-		if txt, _ := obj["content"].(string); regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`).MatchString(txt) && !strings.Contains(txt, secret) {
+		if txt, _ := obj["content"].(string); regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.*-]\*{6}[A-Za-z0-9_@#%^&+=~!.*-]`).MatchString(txt) && !strings.Contains(txt, secret) {
 			sawRedacted = true
 		}
 	}
@@ -101,7 +101,7 @@ func TestRedactionStreamAcrossChunks(t *testing.T) {
 	var placeholder string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
-		if loc := regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.-]\*{6}[A-Za-z0-9_@#%^&+=~!.-]`).FindString(string(raw)); loc != "" {
+		if loc := regexp.MustCompile(`SG_(?:P(?:_[0-9]+)?|C|E)_[0-9a-f]{12}_[A-Za-z0-9_@#%^&+=~!.*-]\*{6}[A-Za-z0-9_@#%^&+=~!.*-]`).FindString(string(raw)); loc != "" {
 			placeholder = loc
 		}
 		if strings.Contains(string(raw), secret) {
