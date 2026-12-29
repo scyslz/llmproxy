@@ -2,18 +2,40 @@ import React, { useState, useEffect } from "react";
 import { ShieldCheck, Check, AlertTriangle, Save, Trash2 } from "lucide-react";
 import { apiFetch } from "../lib/api";
 
-export default function SecretRedactionSettings() {
-  const [redactionMode, setRedactionMode] = useState<"off" | "shadow" | "enforce">("off");
-  const [redactionValues, setRedactionValues] = useState<{ name: string; value: string; env: string }[]>([]);
-  const [redactionIncludeProviderKeys, setRedactionIncludeProviderKeys] = useState(false);
-  const [redactionBuiltins, setRedactionBuiltins] = useState(true);
-  const [redactionEntropy, setRedactionEntropy] = useState(false);
-  const [redactionEntropyMinLength, setRedactionEntropyMinLength] = useState(12);
-  const [redactionEntropyMinChars, setRedactionEntropyMinChars] = useState(4);
-  const [redactionInjectHint, setRedactionInjectHint] = useState(true);
-  const [redactionRestore, setRedactionRestore] = useState(true);
-  const [redactionAllowlistText, setRedactionAllowlistText] = useState("");
-  const [redactionPatterns, setRedactionPatterns] = useState<{ name: string; pattern: string; group: string }[]>([]);
+interface SecretRedactionSettingsProps {
+  initialRedaction?: any;
+  onSaved?: (redaction: any) => void;
+}
+
+export default function SecretRedactionSettings({ initialRedaction, onSaved }: SecretRedactionSettingsProps = {}) {
+  const r0 = initialRedaction || {};
+  const [redactionMode, setRedactionMode] = useState<"off" | "shadow" | "enforce">(
+    r0.mode === "shadow" || r0.mode === "enforce" ? r0.mode : "off"
+  );
+  const [redactionValues, setRedactionValues] = useState<{ name: string; value: string; env: string }[]>(
+    Array.isArray(r0.values)
+      ? r0.values.map((v: any) => ({ name: v.name || "", value: v.value || "", env: v.env || "" }))
+      : []
+  );
+  const [redactionIncludeProviderKeys, setRedactionIncludeProviderKeys] = useState(r0.includeProviderKeys === true);
+  const [redactionBuiltins, setRedactionBuiltins] = useState(r0.builtinPatterns !== false);
+  const [redactionEntropy, setRedactionEntropy] = useState(r0.entropyDetection === true);
+  const [redactionEntropyMinLength, setRedactionEntropyMinLength] = useState(r0.entropyMinLength || 12);
+  const [redactionEntropyMinChars, setRedactionEntropyMinChars] = useState(r0.entropyMinChars || 4);
+  const [redactionInjectHint, setRedactionInjectHint] = useState(r0.injectHint !== false);
+  const [redactionRestore, setRedactionRestore] = useState(r0.restoreResponses !== false);
+  const [redactionAllowlistText, setRedactionAllowlistText] = useState(
+    Array.isArray(r0.allowlist) ? r0.allowlist.join("\n") : ""
+  );
+  const [redactionPatterns, setRedactionPatterns] = useState<{ name: string; pattern: string; group: string }[]>(
+    Array.isArray(r0.patterns)
+      ? r0.patterns.map((p: any) => ({
+          name: p.name || "",
+          pattern: p.pattern || "",
+          group: p.group ? String(p.group) : "",
+        }))
+      : []
+  );
   const [redactionShowRegistered, setRedactionShowRegistered] = useState(false);
   const [redactionTestText, setRedactionTestText] = useState("");
   const [redactionTestResult, setRedactionTestResult] = useState<{ redacted: string; changed: boolean; rules: Record<string, number> } | null>(null);
@@ -31,10 +53,14 @@ export default function SecretRedactionSettings() {
     let cancelled = false;
     (async () => {
       try {
-        const setRes = await apiFetch("/api/settings");
-        if (!cancelled && setRes.ok) {
-          const setData = await setRes.json();
-          applyRedactionSettings(setData.redaction);
+        // App already loaded settings before mounting this panel; only fetch
+        // when mounted standalone (no initial values passed).
+        if (!initialRedaction) {
+          const setRes = await apiFetch("/api/settings");
+          if (!cancelled && setRes.ok) {
+            const setData = await setRes.json();
+            applyRedactionSettings(setData.redaction);
+          }
         }
         if (!cancelled) await fetchRedactionStatus();
       } catch {}
@@ -149,6 +175,7 @@ export default function SecretRedactionSettings() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to update redaction settings");
       applyRedactionSettings(data.redaction);
+      onSaved?.(data.redaction);
       setSuccessMsg(`Redaction saved (mode: ${redactionMode}).`);
       await fetchRedactionStatus();
     } catch (err: any) {
@@ -566,23 +593,33 @@ export default function SecretRedactionSettings() {
                 <div className="text-[10px] text-neutral-500">Recent hits — matched value is masked (first/last chars); the keyword shows what triggered the rule</div>
                 <div className="max-h-40 overflow-y-auto space-y-1">
                   {[...redactionHits].reverse().map((h, i) => (
-                    <div key={i} className="flex items-center gap-2 rounded-lg bg-white border border-neutral-200 px-2 py-1 font-mono text-[10px] min-w-0">
-                      <span className="text-neutral-700 truncate min-w-0 flex-1 text-left" title={h.rule}>{h.rule}</span>
+                    <div
+                      key={i}
+                      className="grid grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(0,1fr)_5.5rem_minmax(0,32%)_4rem] items-center gap-x-2 gap-y-0.5 sm:gap-y-0 rounded-lg bg-white border border-neutral-200 px-2 py-1 font-mono text-[10px] min-w-0"
+                    >
                       <span
-                        className="text-neutral-600 shrink-0 w-24 truncate text-right"
+                        className="col-start-1 row-start-1 text-neutral-700 truncate min-w-0 text-left"
+                        title={h.rule}
+                      >
+                        {h.rule}
+                      </span>
+                      <span
+                        className="col-start-1 row-start-2 sm:col-start-2 sm:row-start-1 text-neutral-600 truncate min-w-0 text-left"
                         title={h.keyword ? `keyword: ${h.keyword}` : "no literal keyword (exact value or entropy)"}
                       >
                         {h.keyword ? h.keyword : "—"}
                       </span>
                       <span
-                        className="text-neutral-500 shrink-0 w-[32%] text-right whitespace-nowrap"
+                        className="col-start-2 row-start-2 sm:col-start-3 sm:row-start-1 text-neutral-500 min-w-0 text-right whitespace-nowrap"
                         title={h.preview}
                       >
                         {h.preview.length > 14
                           ? `${h.preview.slice(0, 3)}…${h.preview.slice(-3)}`
                           : h.preview}
                       </span>
-                      <span className="text-neutral-400 shrink-0 w-16 text-right whitespace-nowrap">{h.length} chars</span>
+                      <span className="col-start-2 row-start-1 sm:col-start-4 sm:row-start-1 text-neutral-400 text-right whitespace-nowrap">
+                        {h.length} chars
+                      </span>
                     </div>
                   ))}
                 </div>

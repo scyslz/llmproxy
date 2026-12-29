@@ -25,6 +25,7 @@ export default function App() {
   const [virtualKeys, setVirtualKeys] = useState<VirtualKey[]>([]);
   const [groups, setGroups] = useState<ProviderGroup[]>([]);
   const [enableVirtualKey, setEnableVirtualKey] = useState(false);
+  const [redactionSettings, setRedactionSettings] = useState<any>(null);
   const [logs, setLogs] = useState<SystemLog[]>([]);
   const [viewRequestId, setViewRequestId] = useState<string | null>(null);
   
@@ -98,6 +99,7 @@ export default function App() {
       setVirtualKeys(keysData);
       setEnableVirtualKey(settingsData.enableVirtualKey);
       setEnableAdminAuth(settingsData.enableAdminAuth || false);
+      setRedactionSettings(settingsData.redaction || {});
       const logsData = Array.isArray(logsDataRaw) ? logsDataRaw : logsDataRaw?.logs ?? [];
       setLogs(logsData);
       if (logsData.length > 0) lastLogIdRef.current = logsData[logsData.length - 1].id ?? 0;
@@ -501,7 +503,7 @@ export default function App() {
               exit={{ opacity: 0, y: -8 }}
               transition={{ duration: 0.22, ease: "easeOut" }}
             >
-              <SecretRedactionSettings />
+              <SecretRedactionSettings initialRedaction={redactionSettings} onSaved={setRedactionSettings} />
             </motion.div>
           )}
 
