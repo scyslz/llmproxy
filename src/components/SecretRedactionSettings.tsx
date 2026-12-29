@@ -566,9 +566,10 @@ export default function SecretRedactionSettings() {
                 <div className="text-[10px] text-neutral-500">Recent hits (value masked: first/last chars only)</div>
                 <div className="max-h-40 overflow-y-auto space-y-1">
                   {[...redactionHits].reverse().map((h, i) => (
-                    <div key={i} className="flex items-center justify-between gap-2 rounded-lg bg-white border border-neutral-200 px-2 py-1 font-mono text-[10px]">
-                      <span className="text-neutral-700 truncate">{h.rule}</span>
-                      <span className="text-neutral-500 shrink-0">{h.preview} · {h.length} chars</span>
+                    <div key={i} className="flex items-center gap-2 rounded-lg bg-white border border-neutral-200 px-2 py-1 font-mono text-[10px] min-w-0">
+                      <span className="text-neutral-700 truncate min-w-0 flex-1" title={h.rule}>{h.rule}</span>
+                      <span className="text-neutral-500 shrink-0 w-[42%] truncate text-right" title={h.preview}>{h.preview}</span>
+                      <span className="text-neutral-400 shrink-0 w-16 text-right whitespace-nowrap">{h.length} chars</span>
                     </div>
                   ))}
                 </div>
