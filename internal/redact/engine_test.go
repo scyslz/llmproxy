@@ -821,3 +821,37 @@ func TestPlaceholderIsCompact8HexAndLegacyStillRestored(t *testing.T) {
 		}
 	}
 }
+
+func TestHitRecordsKeyword(t *testing.T) {
+	tr := true
+	e := New(domain.Redaction{
+		Mode:            "enforce",
+		BuiltinPatterns: &tr,
+		Values:          []domain.RedactionValue{{Name: "GITHUB_TOKEN", Value: "ghp_hitkeywordsecret0123456789012345678901"}},
+		Patterns:        []domain.RedactionPattern{{Name: "cjk-token", Pattern: `\p{Han}[ \t]*([A-Za-z0-9_]{4,})`, Group: 1}},
+	}, nil)
+	e.RedactBody(map[string]interface{}{
+		"messages": []interface{}{
+			map[string]interface{}{"role": "user", "content": "password=SuperSecret123!x and ghp_hitkeywordsecret0123456789012345678901 and 你好啊 abcggf234mjjj"},
+		},
+	}, "/v1/chat/completions")
+	hits := e.Hits()
+	byRule := map[string]Hit{}
+	for _, h := range hits {
+		byRule[h.Rule] = h
+	}
+	if h, ok := byRule["credential-assignment-relaxed"]; !ok || h.Keyword != "password" {
+		t.Errorf("credential-assignment-relaxed keyword = %+v, want password", h)
+	}
+	if h, ok := byRule["exact:GITHUB_TOKEN"]; !ok || h.Keyword != "GITHUB_TOKEN" {
+		t.Errorf("exact keyword = %+v, want GITHUB_TOKEN", h)
+	}
+	if h, ok := byRule["cjk-token"]; !ok || h.Keyword != "cjk-token" {
+		t.Errorf("custom pattern keyword = %+v, want cjk-token", h)
+	}
+	for _, h := range hits {
+		if strings.Contains(h.Keyword, "SuperSecret") {
+			t.Errorf("keyword leaked secret value: %+v", h)
+		}
+	}
+}

@@ -144,6 +144,11 @@ type Hit struct {
 	Rule    string `json:"rule"`
 	Preview string `json:"preview"`
 	Length  int    `json:"length"`
+	// Keyword is the literal text that caused the hit (e.g. "password", "Bearer",
+	// "sk-", a custom pattern name), shown unmasked in the dashboard so the
+	// operator can tell why the value was redacted. Empty for exact values and
+	// entropy hits (which have no literal keyword).
+	Keyword string `json:"keyword,omitempty"`
 }
 
 // Stats records detection counts by rule name and recent hit samples (never
@@ -182,13 +187,13 @@ func (s *Stats) add(name string, n int) {
 	s.mu.Unlock()
 }
 
-func (s *Stats) addHit(rule, value string) {
+func (s *Stats) addHit(rule, value, keyword string) {
 	s.mu.Lock()
 	if s.Rules == nil {
 		s.Rules = map[string]int{}
 	}
 	s.Rules[rule]++
-	s.Hits = append(s.Hits, Hit{Rule: rule, Preview: maskValue(value), Length: len([]rune(value))})
+	s.Hits = append(s.Hits, Hit{Rule: rule, Preview: maskValue(value), Length: len([]rune(value)), Keyword: keyword})
 	if len(s.Hits) > maxRecordedHits {
 		s.Hits = s.Hits[len(s.Hits)-maxRecordedHits:]
 	}
@@ -538,8 +543,8 @@ func (e *Engine) redactString(s string, enforce bool, report map[string]int) (st
 	if !e.Active() || s == "" {
 		return s, nil
 	}
-	record := func(rule, value string) {
-		e.stats.addHit(rule, value)
+	record := func(rule, value, keyword string) {
+		e.stats.addHit(rule, value, keyword)
 		if report != nil {
 			report[rule]++
 		}
@@ -596,7 +601,7 @@ func mergeAdded(dst, src map[string]string) map[string]string {
 	return dst
 }
 
-func (e *Engine) redactSegment(s string, enforce bool, record func(string, string)) (string, map[string]string) {
+func (e *Engine) redactSegment(s string, enforce bool, record func(string, string, string)) (string, map[string]string) {
 	if s == "" {
 		return s, nil
 	}
@@ -644,7 +649,7 @@ func (e *Engine) redactSegment(s string, enforce bool, record func(string, strin
 					}
 					last = i + 1
 					state = 0
-					record("exact:"+e.exact[best].name, value)
+					record("exact:"+e.exact[best].name, value, e.exact[best].name)
 				}
 			}
 		}
@@ -679,7 +684,15 @@ func (e *Engine) redactSegment(s string, enforce bool, record func(string, strin
 				if !ruleHit {
 					continue
 				}
-				next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, rule.group, "P", rule.name, rule.accept, enforce, added, record)
+				// Report the most specific keyword actually present in the text
+				// (longest match) so the dashboard shows the real trigger.
+				matchedKeyword := ""
+				for _, kw := range rule.keywords {
+					if strings.Contains(lower, kw) && len(kw) > len(matchedKeyword) {
+						matchedKeyword = kw
+					}
+				}
+				next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, rule.group, "P", rule.name, rule.accept, enforce, added, record, matchedKeyword)
 				s, lower, added = next, nextLower, nadded
 			}
 		}
@@ -688,7 +701,7 @@ func (e *Engine) redactSegment(s string, enforce bool, record func(string, strin
 	// Phase 3: custom patterns. Group selects the capture group to replace,
 	// so surrounding context (and JSON keys in structured payloads) is kept.
 	for _, rule := range e.custom {
-		next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, rule.group, "C", rule.name, nil, enforce, added, record)
+		next, nextLower, nadded := e.replaceRegex(s, lower, rule.re, rule.group, "C", rule.name, nil, enforce, added, record, "")
 		s, lower, added = next, nextLower, nadded
 	}
 
@@ -944,7 +957,7 @@ func isTokenByte(c byte) bool {
 // redactEntropyTokens scans s for contiguous token-like runs and replaces
 // those that look like high-entropy secrets. It never touches tokens that
 // overlap an existing placeholder and honours the allowlist.
-func (e *Engine) redactEntropyTokens(s, lower string, enforce bool, added map[string]string, record func(string, string)) (string, string, map[string]string) {
+func (e *Engine) redactEntropyTokens(s, lower string, enforce bool, added map[string]string, record func(string, string, string)) (string, string, map[string]string) {
 	if s == "" {
 		return s, lower, added
 	}
@@ -996,7 +1009,7 @@ func (e *Engine) redactEntropyTokens(s, lower string, enforce bool, added map[st
 			added = ingestToken(added, token, tok)
 			last = i
 		}
-		record("entropy-string", tok)
+		record("entropy-string", tok, "")
 	}
 	if !changed {
 		return s, lower, added
@@ -1006,7 +1019,7 @@ func (e *Engine) redactEntropyTokens(s, lower string, enforce bool, added map[st
 	return out.String(), outLower.String(), added
 }
 
-func (e *Engine) replaceRegex(s, lower string, re *regexp.Regexp, group int, kind, name string, accept func(string) bool, enforce bool, added map[string]string, record func(string, string)) (string, string, map[string]string) {
+func (e *Engine) replaceRegex(s, lower string, re *regexp.Regexp, group int, kind, name string, accept func(string) bool, enforce bool, added map[string]string, record func(string, string, string), keyword string) (string, string, map[string]string) {
 	matches := re.FindAllStringSubmatchIndex(s, -1)
 	if len(matches) == 0 {
 		return s, lower, added
@@ -1048,7 +1061,11 @@ func (e *Engine) replaceRegex(s, lower string, re *regexp.Regexp, group int, kin
 			outLower.WriteString(strings.ToLower(token))
 		}
 		last = end
-		record(name, value)
+		kw := keyword
+		if kw == "" && kind == "C" {
+			kw = name
+		}
+		record(name, value, kw)
 	}
 	if !enforce {
 		return s, lower, added

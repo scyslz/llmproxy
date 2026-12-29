@@ -21,7 +21,7 @@ export default function SecretRedactionSettings() {
   const [redactionTestError, setRedactionTestError] = useState<string | null>(null);
   const [redactionSaving, setRedactionSaving] = useState(false);
   const [redactionStats, setRedactionStats] = useState<Record<string, number>>({});
-  const [redactionHits, setRedactionHits] = useState<{ rule: string; preview: string; length: number }[]>([]);
+  const [redactionHits, setRedactionHits] = useState<{ rule: string; preview: string; length: number; keyword?: string }[]>([]);
   const [redactionLastSummary, setRedactionLastSummary] = useState("");
 
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -563,13 +563,19 @@ export default function SecretRedactionSettings() {
             )}
             {redactionHits.length > 0 && (
               <div className="space-y-1 pt-1 border-t border-neutral-200">
-                <div className="text-[10px] text-neutral-500">Recent hits (value masked: first/last chars only)</div>
+                <div className="text-[10px] text-neutral-500">Recent hits — matched value is masked (first/last chars); the keyword shows what triggered the rule</div>
                 <div className="max-h-40 overflow-y-auto space-y-1">
                   {[...redactionHits].reverse().map((h, i) => (
                     <div key={i} className="flex items-center gap-2 rounded-lg bg-white border border-neutral-200 px-2 py-1 font-mono text-[10px] min-w-0">
                       <span className="text-neutral-700 truncate min-w-0 flex-1" title={h.rule}>{h.rule}</span>
                       <span
-                        className="text-neutral-500 shrink-0 w-[42%] text-right whitespace-nowrap"
+                        className="text-neutral-600 shrink-0 w-24 truncate text-right"
+                        title={h.keyword ? `keyword: ${h.keyword}` : "no literal keyword (exact value or entropy)"}
+                      >
+                        {h.keyword ? h.keyword : "—"}
+                      </span>
+                      <span
+                        className="text-neutral-500 shrink-0 w-[32%] text-right whitespace-nowrap"
                         title={h.preview}
                       >
                         {h.preview.length > 14
