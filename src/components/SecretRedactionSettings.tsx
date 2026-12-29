@@ -567,7 +567,7 @@ export default function SecretRedactionSettings() {
                 <div className="max-h-40 overflow-y-auto space-y-1">
                   {[...redactionHits].reverse().map((h, i) => (
                     <div key={i} className="flex items-center gap-2 rounded-lg bg-white border border-neutral-200 px-2 py-1 font-mono text-[10px] min-w-0">
-                      <span className="text-neutral-700 truncate min-w-0 flex-1" title={h.rule}>{h.rule}</span>
+                      <span className="text-neutral-700 truncate min-w-0 flex-1 text-left" title={h.rule}>{h.rule}</span>
                       <span
                         className="text-neutral-600 shrink-0 w-24 truncate text-right"
                         title={h.keyword ? `keyword: ${h.keyword}` : "no literal keyword (exact value or entropy)"}
