@@ -10,11 +10,13 @@ import TerminalLogs from "./components/TerminalLogs";
 import RequestLogs from "./components/RequestLogs";
 import Login from "./components/Login";
 import SecuritySettings from "./components/SecuritySettings";
+import SecretRedactionSettings from "./components/SecretRedactionSettings";
+import type { TabId } from "./components/Header";
 import { apiFetch, setAdminToken } from "./lib/api";
 import { Cpu, Terminal, Shield, Sparkles, CheckCircle2 } from "lucide-react";
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<"providers" | "groups" | "keys" | "playground" | "logs" | "requestlogs" | "settings">("providers");
+  const [activeTab, setActiveTab] = useState<TabId>("providers");
   const [enableAdminAuth, setEnableAdminAuth] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
   
@@ -488,6 +490,18 @@ export default function App() {
                   providers={providers}
                   onViewLogs={handleViewLogs}
                 />
+            </motion.div>
+          )}
+
+          {activeTab === "redaction" && (
+            <motion.div
+              key="redaction"
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.22, ease: "easeOut" }}
+            >
+              <SecretRedactionSettings />
             </motion.div>
           )}
 

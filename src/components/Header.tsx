@@ -1,13 +1,15 @@
 import { Provider, VirtualKey } from "../types";
-import { Cpu, ShieldCheck, ShieldAlert, Layers, Terminal, Play, Radio, Lock, Activity, GitBranch } from "lucide-react";
+import { Cpu, ShieldCheck, ShieldAlert, Layers, Terminal, Play, Radio, Lock, Activity, GitBranch, Shield } from "lucide-react";
+
+export type TabId = "providers" | "groups" | "keys" | "playground" | "logs" | "requestlogs" | "redaction" | "settings";
 
 interface HeaderProps {
   providers: Provider[];
   virtualKeys: VirtualKey[];
   enableVirtualKey: boolean;
   enableAdminAuth?: boolean;
-  activeTab: "providers" | "groups" | "keys" | "playground" | "logs" | "requestlogs" | "settings";
-  setActiveTab: (tab: "providers" | "groups" | "keys" | "playground" | "logs" | "requestlogs" | "settings") => void;
+  activeTab: TabId;
+  setActiveTab: (tab: TabId) => void;
 }
 
 export default function Header({
@@ -86,6 +88,7 @@ export default function Header({
             { id: "playground", label: "Playground", icon: <Play className="w-4 h-4" /> },
             { id: "logs", label: "System Logs", icon: <Terminal className="w-4 h-4" /> },
             { id: "requestlogs", label: "Usage", icon: <Activity className="w-4 h-4" /> },
+            { id: "redaction", label: "Redaction", icon: <Shield className="w-4 h-4" /> },
             { id: "settings", label: "Security", icon: <Lock className="w-4 h-4" /> }
           ] as const).map((tab) => {
             const isSelected = activeTab === tab.id;
