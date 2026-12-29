@@ -51,10 +51,48 @@ type builtinRule struct {
 	accept func(string) bool
 }
 
+const credentialJunkEdges = "(){}[]<>"
+
+// isSyntaxJunk reports whether a matched value is code syntax rather than a
+// credential: a call/member expression such as get_client_token() or
+// config.token, which shows up in prose and tool output far more often than
+// in a real secret assignment.
+func isSyntaxJunk(v string) bool {
+	t := strings.TrimSpace(v)
+	if t == "" {
+		return false
+	}
+	// Bare function call / member access / index expression: no spaces, only
+	// identifier characters plus connectors, and it ends with a closing
+	// bracket (get_client_token(), config["api_key"]).
+	if !strings.ContainsAny(t, " \t") && strings.ContainsAny(t[len(t)-1:], ")]}") {
+		ok := true
+		for _, r := range t {
+			if !(r == '_' || r == '.' || r == '-' || r == ':' || r == '/' ||
+				(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+				(r >= '0' && r <= '9') || strings.ContainsRune("()[]{}\"'", r)) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// trimCredentialEdges drops bracket/quote noise from both ends of a matched
+// value so "Bearer abcdefy}" records abcdefy instead of swallowing the closing
+// brace of the surrounding JSON/object literal.
+func trimCredentialEdges(v string) string {
+	return strings.Trim(v, credentialJunkEdges+"\"'")
+}
+
 // looksLikeCredentialValue is the sanity check for relaxed context rules:
 // long enough and not a plain word or pure number.
 func looksLikeCredentialValue(v string) bool {
-	if len(v) < 6 {
+	if len(v) < 6 || isSyntaxJunk(v) {
 		return false
 	}
 	hasLetter, hasNonLetter := false, false
@@ -66,6 +104,28 @@ func looksLikeCredentialValue(v string) bool {
 		}
 	}
 	return hasLetter && hasNonLetter
+}
+
+// looksLikeSchemeCredential validates an "Authorization: Scheme value" match:
+// the scheme must survive edge trimming and the value must not be bare syntax
+// such as "()" or a lone brace.
+func looksLikeSchemeCredential(v string) bool {
+	t := trimCredentialEdges(v)
+	fields := strings.Fields(t)
+	if len(fields) < 2 {
+		return false
+	}
+	value := trimCredentialEdges(fields[len(fields)-1])
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			strings.ContainsRune("_-.~+/=@#%^&!:*", r) {
+			return true
+		}
+	}
+	return false
 }
 
 var builtinRules = []builtinRule{
@@ -85,8 +145,9 @@ var builtinRules = []builtinRule{
 		// "Authorization: <placeholder>" header name).
 		name:     "auth-scheme-credential",
 		keywords: []string{"bearer", "authorization", "basic", "token"},
-		re:       regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization|x-authorization)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?[ \t]*((?:bearer|basic|token)[ \t]+\\*["']?[^\s"'\\,;，。]{1,})`),
+		re:       regexp.MustCompile(`(?i)\b(?:authorization|proxy-authorization|x-authorization)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?[ \t]*((?:bearer|basic|token)[ \t]+\\*["']?[^\s"'\\,;，。(){}\[\]<>]{1,})`),
 		group:    1,
+		accept:   looksLikeSchemeCredential,
 	},
 	{
 		name:     "credential-assignment",
@@ -103,7 +164,7 @@ var builtinRules = []builtinRule{
 			"passphrase", "pwd", "bearer", "authorization", "access_key",
 			"accesskey", "private_key", "privatekey", "client_secret",
 		},
-		re:     regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|token|password|passwd|passphrase|pwd|bearer|authorization|access[_-]?key|private[_-]?key|client[_-]?secret)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([^\s"'\\，。；,;]{6,})`),
+		re:     regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|token|password|passwd|passphrase|pwd|bearer|authorization|access[_-]?key|private[_-]?key|client[_-]?secret)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([^\s"'\\，。；,;(){}\[\]<>]{6,})`),
 		group:  1,
 		accept: looksLikeCredentialValue,
 	},

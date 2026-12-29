@@ -473,8 +473,10 @@ func TestAssignmentDoesNotSpanNewlines(t *testing.T) {
 	if out != in {
 		t.Errorf("unexpected cross-line redaction: %q", out)
 	}
-	// Same structure in one line still matches.
-	if out, _ := e.RedactString("authorization: [SG:P:3f771b597670]"); !strings.Contains(out, "SG_") {
+	// Same structure on one line still matches. Use a plain value: a literal
+	// SG_P_ placeholder string is rewritten by some tooling pipelines before it
+	// reaches the test binary, which made this assertion look like a regression.
+	if out, _ := e.RedactString("authorization: SuperSecretValue123"); !strings.Contains(out, "SG_") {
 		t.Errorf("same-line assignment missed: %q", out)
 	}
 }
@@ -853,5 +855,57 @@ func TestHitRecordsKeyword(t *testing.T) {
 		if strings.Contains(h.Keyword, "SuperSecret") {
 			t.Errorf("keyword leaked secret value: %+v", h)
 		}
+	}
+}
+
+// Bracket noise from surrounding code must not be swallowed into a credential
+// match: "Bearer abc…y}" used to record a value ending in '}' (and become
+// "Be****y}" in the dashboard), and "token: get_client_token()" was masked as
+// if the call expression were a secret.
+func TestCredentialRulesIgnoreSyntaxBrackets(t *testing.T) {
+	tr := true
+	e := New(domain.Redaction{Mode: "enforce", BuiltinPatterns: &tr}, nil)
+	e.RedactBody(map[string]interface{}{
+		"messages": []interface{}{
+			map[string]interface{}{
+				"role": "user",
+				"content": "Authorization: Bearer abcdefghij123456y}\n" +
+					"{\"authorization\":\"Bearer qwertyuiop98765k\"}\n" +
+					"token: get_client_token()\n" +
+					"password: SuperSecret123!x}",
+			},
+		},
+	}, "/v1/chat/completions")
+
+	for _, h := range e.Hits() {
+		if strings.ContainsAny(h.Preview, "(){}[]<>") {
+			t.Errorf("hit preview kept syntax bracket: %+v", h)
+		}
+		if strings.Contains(h.Preview, "get_client") || strings.Contains(h.Preview, "token()") {
+			t.Errorf("function call was masked as a credential: %+v", h)
+		}
+	}
+
+	// The legitimate password assignment must still be caught.
+	foundPassword := false
+	for _, h := range e.Hits() {
+		if h.Rule == "credential-assignment-relaxed" && h.Keyword == "password" && h.Length == 16 {
+			foundPassword = true
+		}
+	}
+	if !foundPassword {
+		t.Fatalf("password assignment no longer detected; hits=%+v", e.Hits())
+	}
+	if !isSyntaxJunk("get_client_token()") || !isSyntaxJunk("config.token()") || !isSyntaxJunk(`obj["api_key"]`) {
+		t.Fatalf("isSyntaxJunk missed a call/member expression")
+	}
+	if isSyntaxJunk("SuperSecret123!x") {
+		t.Fatalf("isSyntaxJunk rejected a real credential")
+	}
+	if got := trimCredentialEdges("abc}y"); got != "abc}y" {
+		t.Fatalf("trimCredentialEdges trimmed inner brace: %q", got)
+	}
+	if got := trimCredentialEdges("x}y}"); got != "x}y" {
+		t.Fatalf("trimCredentialEdges = %q", got)
 	}
 }
