@@ -80,30 +80,31 @@ export default function Header({
 
       {/* Navigation Tabs */}
       <div className="border-t border-neutral-100 bg-neutral-50/50">
-        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 flex space-x-1 overflow-x-auto no-scrollbar">
+        <div className="max-w-7xl mx-auto px-3.5 sm:px-6 flex space-x-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {([
-            { id: "providers", label: "Providers", icon: <Layers className="w-4 h-4" /> },
-            { id: "groups", label: "Groups", icon: <GitBranch className="w-4 h-4" /> },
-            { id: "keys", label: "Virtual Keys", icon: <ShieldCheck className="w-4 h-4" /> },
-            { id: "playground", label: "Playground", icon: <Play className="w-4 h-4" /> },
-            { id: "logs", label: "System Logs", icon: <Terminal className="w-4 h-4" /> },
-            { id: "requestlogs", label: "Usage", icon: <Activity className="w-4 h-4" /> },
-            { id: "redaction", label: "Redaction", icon: <Shield className="w-4 h-4" /> },
-            { id: "settings", label: "Security", icon: <Lock className="w-4 h-4" /> }
+            { id: "providers", label: "Providers", short: "Providers", icon: <Layers className="w-4 h-4" /> },
+            { id: "groups", label: "Groups", short: "Groups", icon: <GitBranch className="w-4 h-4" /> },
+            { id: "keys", label: "Virtual Keys", short: "Keys", icon: <ShieldCheck className="w-4 h-4" /> },
+            { id: "playground", label: "Playground", short: "Playground", icon: <Play className="w-4 h-4" /> },
+            { id: "logs", label: "System Logs", short: "Logs", icon: <Terminal className="w-4 h-4" /> },
+            { id: "requestlogs", label: "Usage", short: "Usage", icon: <Activity className="w-4 h-4" /> },
+            { id: "redaction", label: "Redaction", short: "Redaction", icon: <Shield className="w-4 h-4" /> },
+            { id: "settings", label: "Settings", short: "Settings", icon: <Lock className="w-4 h-4" /> }
           ] as const).map((tab) => {
             const isSelected = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 onClick={() => setActiveTab(tab.id as any)}
-                className={`flex items-center space-x-2 px-5 py-3 text-xs font-semibold border-b-2 transition-all cursor-pointer ${
+                className={`flex shrink-0 items-center space-x-1.5 whitespace-nowrap px-2.5 sm:px-5 py-3 text-[11px] sm:text-xs font-semibold border-b-2 transition-all cursor-pointer ${
                   isSelected
                     ? "border-neutral-900 text-neutral-900 bg-white shadow-2xs font-bold"
                     : "border-transparent text-neutral-500 hover:text-neutral-800 hover:bg-neutral-100/50"
                 }`}
               >
                 {tab.icon}
-                <span>{tab.label}</span>
+                <span className="hidden sm:inline">{tab.label}</span>
+                <span className="sm:hidden">{tab.short}</span>
               </button>
             );
           })}
