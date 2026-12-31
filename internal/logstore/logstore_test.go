@@ -462,3 +462,134 @@ func TestOpenSystemMigratesLegacySchema(t *testing.T) {
 		t.Fatalf("unexpected: %+v", logs)
 	}
 }
+
+func TestRequestStoreExactFiltersAndModels(t *testing.T) {
+	dir := tempDir(t)
+	s, err := OpenRequest(dir, 100)
+	if err != nil {
+		t.Fatalf("OpenRequest: %v", err)
+	}
+	defer s.Close()
+
+	base := time.Now().UnixMilli()
+	ins := func(i int, id, key, model string) {
+		if err := s.Insert(&RequestLog{
+			ID: id, Timestamp: time.UnixMilli(base + int64(i)).UTC().Format("2006-01-02T15:04:05.000Z"),
+			KeyName: key, Model: model, Status: 200, TotalTokens: 1,
+		}); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+	ins(1, "a", "alice", "gpt-4o")
+	ins(2, "b", "alice-admin", "gpt-4o-mini")
+	ins(3, "c", "bob", "gpt-4o")
+
+	byKey, err := s.Query(QueryFilter{Key: "alice"}, 10, 0)
+	if err != nil {
+		t.Fatalf("Query key: %v", err)
+	}
+	if len(byKey) != 1 || byKey[0].ID != "a" {
+		t.Fatalf("exact key filter = %+v, want only id a", byKey)
+	}
+
+	byModel, err := s.Query(QueryFilter{Model: "gpt-4o"}, 10, 0)
+	if err != nil {
+		t.Fatalf("Query model: %v", err)
+	}
+	if len(byModel) != 2 {
+		t.Fatalf("exact model filter len = %d, want 2", len(byModel))
+	}
+	for _, l := range byModel {
+		if l.Model != "gpt-4o" {
+			t.Fatalf("exact model filter returned %q", l.Model)
+		}
+	}
+
+	models, err := s.DistinctModels()
+	if err != nil {
+		t.Fatalf("DistinctModels: %v", err)
+	}
+	if len(models) != 2 || models[0] != "gpt-4o" || models[1] != "gpt-4o-mini" {
+		t.Fatalf("DistinctModels = %v, want [gpt-4o gpt-4o-mini]", models)
+	}
+}
+
+func TestRequestStoreSpeedOutlierExcluded(t *testing.T) {
+	dir := tempDir(t)
+	s, err := OpenRequest(dir, 100)
+	if err != nil {
+		t.Fatalf("OpenRequest: %v", err)
+	}
+	defer s.Close()
+
+	base := time.Now().UnixMilli()
+	mk := func(i int, tps float64) *RequestLog {
+		return &RequestLog{
+			ID: "speed-" + itoa2(i), Timestamp: time.UnixMilli(base + int64(i)).UTC().Format("2006-01-02T15:04:05.000Z"),
+			Model: "m", Status: 200, DurationMS: 2000, FirstTokenMS: 200, TokensPerSec: tps, Stream: true,
+			CompletionToks: 100, TotalTokens: 100,
+		}
+	}
+	for i, tps := range []float64{40, 80, 500, 501, 1200} {
+		if err := s.Insert(mk(i+1, tps)); err != nil {
+			t.Fatalf("Insert: %v", err)
+		}
+	}
+
+	avgTTFT, avgTPS, samples, err := s.LatencyStats(QueryFilter{})
+	if err != nil {
+		t.Fatalf("LatencyStats: %v", err)
+	}
+	if samples != 5 || avgTTFT != 200 {
+		t.Fatalf("samples/avgTTFT = %d/%d, want 5/200", samples, avgTTFT)
+	}
+	wantTPS := 206.7 // (40 + 80 + 500) / 3; 501 and 1200 are outliers
+	if avgTPS != wantTPS {
+		t.Fatalf("avgTPS = %v, want %v", avgTPS, wantTPS)
+	}
+}
+
+func TestRequestStoreStatsCache(t *testing.T) {
+	dir := tempDir(t)
+	s, err := OpenRequest(dir, 100)
+	if err != nil {
+		t.Fatalf("OpenRequest: %v", err)
+	}
+	defer s.Close()
+
+	base := time.Now().UnixMilli()
+	mk := func(i int, id string) *RequestLog {
+		return &RequestLog{
+			ID: id, Timestamp: time.UnixMilli(base + int64(i)).UTC().Format("2006-01-02T15:04:05.000Z"),
+			Model: "m", Status: 200, TotalTokens: 10,
+		}
+	}
+	_ = s.Insert(mk(1, "c1"))
+	cachedCount, _, _, _, _, _, _, _, err := s.StatsSummaryCached(QueryFilter{})
+	if err != nil || cachedCount != 1 {
+		t.Fatalf("StatsSummaryCached first = %d, err=%v", cachedCount, err)
+	}
+
+	_ = s.Insert(mk(2, "c2"))
+	cachedCount, _, _, _, _, _, _, _, _ = s.StatsSummaryCached(QueryFilter{})
+	if cachedCount != 1 {
+		t.Fatalf("StatsSummaryCached should serve cached count 1, got %d", cachedCount)
+	}
+	rawCount, _, _, _, _, _, _, _, _ := s.StatsSummary(QueryFilter{})
+	if rawCount != 2 {
+		t.Fatalf("StatsSummary raw count = %d, want 2", rawCount)
+	}
+
+	otherCount, _, _, _, _, _, _, _, _ := s.StatsSummaryCached(QueryFilter{Provider: "p"})
+	if otherCount != 0 {
+		t.Fatalf("StatsSummaryCached other filter = %d, want 0", otherCount)
+	}
+
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	cachedCount, _, _, _, _, _, _, _, _ = s.StatsSummaryCached(QueryFilter{})
+	if cachedCount != 0 {
+		t.Fatalf("StatsSummaryCached after Clear = %d, want 0", cachedCount)
+	}
+}

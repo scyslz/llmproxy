@@ -98,7 +98,6 @@ export default function ProviderCard({
       modelContextLengths: {} as Record<string, number>,
       modelMaxOutputs: {} as Record<string, number>
   });
-  const [showApiKeyId, setShowApiKeyId] = useState<string | null>(null);
   const [showApiKeyForm, setShowApiKeyForm] = useState(false);
   // For new providers: once the user edits the ID manually, stop regenerating
   // it from the display name. Display Name is the single source of truth.
@@ -1050,7 +1049,6 @@ export default function ProviderCard({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-5">
         {providers.map((p) => {
           const isActive = p.enabled;
-          const hasKey = p.apiKey && p.apiKey.length > 0;
           const cardKeyword = cardSearchKeywords[p.id] || "";
           const cardFilteredModels = (p.models || [])
             .map((m) => m.id)
@@ -1095,32 +1093,6 @@ export default function ProviderCard({
                     <span className="ml-1 shrink-0 px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase bg-neutral-200 text-neutral-600">
                       {p.protocol || "auto"}
                     </span>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 text-neutral-500 text-[11px]">
-                    <span className="shrink-0">API Key:</span>
-                    <div className="flex items-center space-x-1 min-w-0">
-                      <span className="font-semibold font-mono text-neutral-700 min-w-0 break-all text-right">
-                        {hasKey ? (
-                          showApiKeyId === p.id ? (
-                            p.apiKey
-                          ) : (
-                            "••••••••••••"
-                          )
-                        ) : (
-                          <span className="text-red-500 font-semibold italic">Missing Key</span>
-                        )}
-                      </span>
-                      {hasKey && (
-                        <button
-                          onClick={() => setShowApiKeyId(showApiKeyId === p.id ? null : p.id)}
-                          className="text-neutral-400 hover:text-neutral-700 p-0.5 cursor-pointer shrink-0"
-                          title={showApiKeyId === p.id ? "Hide key" : "Show key"}
-                        >
-                          {showApiKeyId === p.id ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                        </button>
-                      )}
-                    </div>
                   </div>
 
                   <div className="flex items-center justify-between text-neutral-500 text-[11px]">

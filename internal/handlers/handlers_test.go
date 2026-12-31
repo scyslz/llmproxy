@@ -547,3 +547,64 @@ func TestHandleRedactionTestPreview(t *testing.T) {
 		t.Fatalf("test mutated live config: %+v", m.Cfg.Get().Redaction.Patterns)
 	}
 }
+
+func TestHandleRedactionTestBuiltinKeyword(t *testing.T) {
+	m := newTestManager(t)
+	m.Cfg.Update(func(c *domain.Config) {
+		c.Redaction.Mode = "enforce"
+		tr := true
+		c.Redaction.BuiltinPatterns = &tr
+	})
+	body := `{"text":"client secret dsdsd12 and 我的密码dsdsd12"}`
+	w := postJSON(m, "/api/redaction/test", body, m.HandleRedactionTest)
+	if w.Code != 200 {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Redacted string         `json:"redacted"`
+		Changed  bool           `json:"changed"`
+		Rules    map[string]int `json:"rules"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !out.Changed || strings.Contains(out.Redacted, "dsdsd12") {
+		t.Fatalf("expected keyword redaction, got %+v", out)
+	}
+	if out.Rules["keyword-credential"] < 1 || out.Rules["credential-assignment-cjk-bare"] < 1 {
+		t.Fatalf("expected builtin keyword hits, got %+v", out.Rules)
+	}
+	falsePos := postJSON(m, "/api/redaction/test", `{"text":"client secret policy"}`, m.HandleRedactionTest)
+	var fp struct {
+		Changed bool `json:"changed"`
+	}
+	if err := json.Unmarshal(falsePos.Body.Bytes(), &fp); err != nil {
+		t.Fatalf("decode false positive: %v", err)
+	}
+	if fp.Changed {
+		t.Fatalf("false positive: %s", falsePos.Body.String())
+	}
+}
+
+func TestHandleRequestLogModels(t *testing.T) {
+	m := newTestManager(t)
+	base := time.Now().UnixMilli()
+	for i, model := range []string{"gpt-4o", "claude-3", "gpt-4o"} {
+		_ = m.ReqStore.Insert(&logstore.RequestLog{
+			ID: "m-" + string(rune('a'+i)), Timestamp: time.UnixMilli(base + int64(i)).UTC().Format("2006-01-02T15:04:05.000Z"),
+			KeyName: "k", Model: model, Status: 200,
+		})
+	}
+	w, req := doGet(m, "/api/request-logs/models")
+	m.HandleRequestLogModels(w, req)
+	if w.Code != 200 {
+		t.Fatalf("status = %d body=%s", w.Code, w.Body.String())
+	}
+	var models []string
+	if err := json.Unmarshal(w.Body.Bytes(), &models); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(models) != 2 || models[0] != "claude-3" || models[1] != "gpt-4o" {
+		t.Fatalf("models = %v, want [claude-3 gpt-4o]", models)
+	}
+}

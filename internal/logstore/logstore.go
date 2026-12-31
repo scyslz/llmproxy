@@ -14,6 +14,14 @@ import (
 
 const maxOpenConns = 4
 
+const (
+	// maxValidTokensPerSec excludes obviously bogus throughput samples
+	// (tiny completions / millisecond rounding) from the average speed.
+	maxValidTokensPerSec = 500.0
+	statsCacheTTL        = 5 * time.Second
+	statsCacheMaxEntries = 64
+)
+
 // SystemLog is the row model for the system_logs table.
 type SystemLog struct {
 	ID        int64   `json:"id"`
@@ -55,6 +63,7 @@ type RequestLog struct {
 }
 
 // QueryFilter carries the optional filters for request log queries.
+// Key, Model and Provider are exact matches; From/To are inclusive epoch-ms bounds.
 type QueryFilter struct {
 	Key      string
 	Model    string
@@ -77,13 +86,33 @@ type RequestStore struct {
 	db    *sql.DB
 	max   int
 	count int // cached row count so Insert doesn't COUNT(*) the whole table
+
+	cacheMu    sync.Mutex
+	statsCache map[statsCacheKey]statsCacheEntry
+}
+
+type statsCacheKey struct {
+	key, model, provider, status string
+	from, to                     int64
+}
+
+type statsCacheEntry struct {
+	at     time.Time
+	result statsResult
+}
+
+type statsResult struct {
+	count, prompt, completion, cached, total, avgFirstTokenMS int64
+	avgTokensPerSec                                           float64
+	samples                                                   int64
 }
 
 func openDB(path string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)" +
+		"&_pragma=mmap_size(268435456)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -375,7 +404,7 @@ func OpenRequest(path string, max int) (*RequestStore, error) {
 		CREATE INDEX IF NOT EXISTS idx_req_key_time ON request_logs(key_name, time);
 		CREATE INDEX IF NOT EXISTS idx_req_model_time ON request_logs(model, time);
 		CREATE INDEX IF NOT EXISTS idx_req_provider_time ON request_logs(provider, time);
-		CREATE INDEX IF NOT EXISTS idx_req_status_time ON request_logs(status, time);
+		DROP INDEX IF EXISTS idx_req_status_time;
 		DROP INDEX IF EXISTS idx_req_key;
 		DROP INDEX IF EXISTS idx_req_model;
 	`); err != nil {
@@ -466,8 +495,6 @@ func (s *RequestStore) Insert(l *RequestLog) error {
 
 // Query returns request logs with filters, newest first, paginated.
 func (s *RequestStore) Query(f QueryFilter, limit, offset int) ([]RequestLog, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	where, args := buildFilters(f)
 	rows, err := s.db.Query(
 		"SELECT id, time, key_name, key_id, model, upstream_model, provider, path, method, "+
@@ -511,18 +538,18 @@ func (s *RequestStore) Query(f QueryFilter, limit, offset int) ([]RequestLog, er
 // StatsSummary aggregates token usage, request count and latency metrics in a
 // single scan of the filtered rows. Rows without a recorded first token
 // (non-stream or failed requests) are excluded from the latency averages.
+// Avg Speed ignores rows without a speed sample and outliers above
+// maxValidTokensPerSec.
 func (s *RequestStore) StatsSummary(f QueryFilter) (count, prompt, completion, cached, total, avgFirstTokenMS int64, avgTokensPerSec float64, samples int64, err error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	where, args := buildFilters(f)
 	var ttft, tps float64
 	err = s.db.QueryRow(
 		"SELECT COUNT(*), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0), "+
 			"COALESCE(SUM(cached_tokens),0), COALESCE(SUM(total_tokens),0), "+
 			"COALESCE(AVG(CASE WHEN first_token_ms > 0 THEN first_token_ms END),0), "+
-			"COALESCE(AVG(CASE WHEN tokens_per_sec > 0 THEN tokens_per_sec END),0), "+
+			"COALESCE(AVG(CASE WHEN tokens_per_sec > 0 AND tokens_per_sec <= ? THEN tokens_per_sec END),0), "+
 			"COALESCE(SUM(CASE WHEN first_token_ms > 0 THEN 1 ELSE 0 END),0) "+
-			"FROM request_logs"+where, args...).
+			"FROM request_logs"+where, append([]interface{}{maxValidTokensPerSec}, args...)...).
 		Scan(&count, &prompt, &completion, &cached, &total, &ttft, &tps, &samples)
 	if err != nil {
 		return 0, 0, 0, 0, 0, 0, 0, 0, err
@@ -530,6 +557,77 @@ func (s *RequestStore) StatsSummary(f QueryFilter) (count, prompt, completion, c
 	avgFirstTokenMS = int64(math.Round(ttft))
 	avgTokensPerSec = math.Round(tps*10) / 10
 	return count, prompt, completion, cached, total, avgFirstTokenMS, avgTokensPerSec, samples, nil
+}
+
+func makeStatsCacheKey(f QueryFilter) statsCacheKey {
+	k := statsCacheKey{key: f.Key, model: f.Model, provider: f.Provider, status: f.Status, from: -1, to: -1}
+	if f.From != nil {
+		k.from = *f.From
+	}
+	if f.To != nil {
+		k.to = *f.To
+	}
+	return k
+}
+
+// StatsSummaryCached serves StatsSummary results from a short-lived in-memory
+// cache so repeated dashboard refreshes and pagination don't re-scan the table.
+func (s *RequestStore) StatsSummaryCached(f QueryFilter) (count, prompt, completion, cached, total, avgFirstTokenMS int64, avgTokensPerSec float64, samples int64, err error) {
+	key := makeStatsCacheKey(f)
+	s.cacheMu.Lock()
+	if entry, ok := s.statsCache[key]; ok && time.Since(entry.at) < statsCacheTTL {
+		r := entry.result
+		s.cacheMu.Unlock()
+		return r.count, r.prompt, r.completion, r.cached, r.total, r.avgFirstTokenMS, r.avgTokensPerSec, r.samples, nil
+	}
+	s.cacheMu.Unlock()
+
+	count, prompt, completion, cached, total, avgFirstTokenMS, avgTokensPerSec, samples, err = s.StatsSummary(f)
+	if err != nil {
+		return 0, 0, 0, 0, 0, 0, 0, 0, err
+	}
+
+	s.cacheMu.Lock()
+	if s.statsCache == nil {
+		s.statsCache = make(map[statsCacheKey]statsCacheEntry)
+	}
+	if len(s.statsCache) >= statsCacheMaxEntries {
+		for k, entry := range s.statsCache {
+			if time.Since(entry.at) >= statsCacheTTL {
+				delete(s.statsCache, k)
+			}
+		}
+		if len(s.statsCache) >= statsCacheMaxEntries {
+			s.statsCache = make(map[statsCacheKey]statsCacheEntry)
+		}
+	}
+	s.statsCache[key] = statsCacheEntry{
+		at: time.Now(),
+		result: statsResult{
+			count: count, prompt: prompt, completion: completion, cached: cached, total: total,
+			avgFirstTokenMS: avgFirstTokenMS, avgTokensPerSec: avgTokensPerSec, samples: samples,
+		},
+	}
+	s.cacheMu.Unlock()
+	return count, prompt, completion, cached, total, avgFirstTokenMS, avgTokensPerSec, samples, nil
+}
+
+// DistinctModels returns the distinct model names present in request logs.
+func (s *RequestStore) DistinctModels() ([]string, error) {
+	rows, err := s.db.Query("SELECT DISTINCT model FROM request_logs WHERE model IS NOT NULL AND model != '' ORDER BY model")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	models := make([]string, 0)
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return nil, err
+		}
+		models = append(models, m)
+	}
+	return models, rows.Err()
 }
 
 // Stats aggregates token usage over filtered rows.
@@ -553,6 +651,9 @@ func (s *RequestStore) Clear() error {
 		return err
 	}
 	s.count = 0
+	s.cacheMu.Lock()
+	s.statsCache = nil
+	s.cacheMu.Unlock()
 	// Checkpoint then VACUUM so the on-disk size reflects reality.
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	_, _ = s.db.Exec("VACUUM")
@@ -566,12 +667,12 @@ func buildFilters(f QueryFilter) (string, []interface{}) {
 	var clauses []string
 	var args []interface{}
 	if f.Key != "" {
-		clauses = append(clauses, "key_name LIKE ?")
-		args = append(args, "%"+f.Key+"%")
+		clauses = append(clauses, "key_name = ?")
+		args = append(args, f.Key)
 	}
 	if f.Model != "" {
-		clauses = append(clauses, "model LIKE ?")
-		args = append(args, "%"+f.Model+"%")
+		clauses = append(clauses, "model = ?")
+		args = append(args, f.Model)
 	}
 	if f.Provider != "" {
 		clauses = append(clauses, "provider = ?")

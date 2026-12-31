@@ -352,11 +352,10 @@ export default function KeyManager({
               No virtual keys configured. Generate one above to restrict proxy routing.
             </div>
           ) : (
-            <table className="w-full text-left border-collapse min-w-[650px]">
+            <table className="w-full text-left border-collapse min-w-[560px]">
               <thead>
                 <tr className="border-b border-neutral-150 text-[10px] uppercase font-bold tracking-wider text-neutral-400">
                   <th className="pb-3 pl-1">Key Name</th>
-                  <th className="pb-3">Virtual API Key</th>
                   <th className="pb-3">Allowed Providers</th>
                   <th className="pb-3">Created At</th>
                   <th className="pb-3 text-right">Actions</th>
@@ -366,22 +365,6 @@ export default function KeyManager({
                 {keys.map((k) => (
                   <tr key={k.key} className="hover:bg-neutral-50/50 transition-colors">
                     <td className="py-4 pl-1 font-semibold text-neutral-800">{k.name}</td>
-                    <td className="py-4 font-mono text-neutral-600">
-                      <div className="flex items-center space-x-1.5 bg-neutral-50 border border-neutral-150 rounded px-2 py-0.5 w-fit">
-                        <span>{k.key.substring(0, 16)}...</span>
-                        <button
-                          onClick={() => handleCopy(k.key)}
-                          className="text-neutral-400 hover:text-neutral-700 p-0.5 transition-colors"
-                          title="Copy full key"
-                        >
-                          {copiedKey === k.key ? (
-                            <Check className="w-3 h-3 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                        </button>
-                      </div>
-                    </td>
                     <td className="py-4">
                       {!(k.providerIds || []).length || (k.providerIds || []).includes("all") || (k.providerIds || []).includes("*") ? (
                         <span className="bg-emerald-100 text-emerald-800 border border-emerald-200 px-2.5 py-0.5 rounded-full text-[10px] font-bold inline-flex items-center space-x-1">
@@ -437,6 +420,17 @@ export default function KeyManager({
                           </>
                         ) : (
                           <>
+                            <button
+                              onClick={() => handleCopy(k.key)}
+                              className="p-1.5 hover:bg-neutral-100 text-neutral-400 hover:text-neutral-700 rounded-lg transition-colors inline-flex"
+                              title="Copy Key"
+                            >
+                              {copiedKey === k.key ? (
+                                <Check className="w-4 h-4 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-4 h-4" />
+                              )}
+                            </button>
                             <button
                               onClick={() => startEdit(k)}
                               className="p-1.5 hover:bg-neutral-100 text-neutral-400 hover:text-neutral-700 rounded-lg transition-colors inline-flex"

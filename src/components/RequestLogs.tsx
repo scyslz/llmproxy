@@ -20,6 +20,9 @@ function RequestLogs({ virtualKeys, providers, onViewLogs }: RequestLogsProps) {
   const [statusFilter, setStatusFilter] = useState("");
   const [timeRange, setTimeRange] = useState("thismonth");
   const [page, setPage] = useState(1);
+  const [modelOptions, setModelOptions] = useState<string[]>([]);
+  const statsSigRef = useRef("");
+  const forceStatsRef = useRef(false);
   const PAGE_SIZE = 20;
 
   const TIME_RANGES = [
@@ -58,40 +61,78 @@ function RequestLogs({ virtualKeys, providers, onViewLogs }: RequestLogsProps) {
     return params.toString();
   }, [keyFilter, providerFilter, modelFilter, statusFilter, timeRange]);
 
-  const fetchLogs = useCallback(async (p: number) => {
+  const filterSignature = useCallback(
+    () => JSON.stringify([keyFilter, providerFilter, modelFilter, statusFilter, timeRange]),
+    [keyFilter, providerFilter, modelFilter, statusFilter, timeRange]
+  );
+
+  const fetchLogs = useCallback(async (p: number, forceStats = false) => {
     const seq = ++seqRef.current;
+    const q = buildQuery(p);
+    const sig = filterSignature();
+    const withStats = forceStats || sig !== statsSigRef.current;
+    setLoading(true);
     try {
-      const q = buildQuery(p);
       const [logsRes, statsRes] = await Promise.all([
         apiFetch(`/api/request-logs?${q}`),
-        apiFetch(`/api/request-logs/stats?${q}`)
+        withStats ? apiFetch(`/api/request-logs/stats?${q}`) : Promise.resolve(null),
       ]);
       const [logsData, statsData] = await Promise.all([
         logsRes.ok ? logsRes.json() : null,
-        statsRes.ok ? statsRes.json() : null,
+        statsRes && statsRes.ok ? statsRes.json() : null,
       ]);
       // 忽略过期响应：快速切换分页/筛选时只采用最后一次请求的结果。
       if (seq !== seqRef.current) return;
       if (logsData) setLogs(logsData);
-      if (statsData) setStats(statsData);
+      if (statsData) {
+        setStats(statsData);
+        statsSigRef.current = sig;
+      }
     } catch {
       // ignore polling errors
+    } finally {
+      if (seq === seqRef.current) setLoading(false);
     }
-  }, [buildQuery]);
+  }, [buildQuery, filterSignature]);
+
+  const fetchModelOptions = useCallback(async () => {
+    try {
+      const res = await apiFetch("/api/request-logs/models");
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) {
+          setModelOptions(data.map(String));
+          return;
+        }
+      }
+    } catch {}
+    const fallback = Array.from(
+      new Set(providers.flatMap((p) => (p.models || []).map((m) => m.id)))
+    ).sort();
+    setModelOptions(fallback);
+  }, [providers]);
 
   useEffect(() => {
-    fetchLogs(page);
+    fetchModelOptions();
+  }, [fetchModelOptions]);
+
+  useEffect(() => {
+    const force = forceStatsRef.current;
+    forceStatsRef.current = false;
+    fetchLogs(page, force);
   }, [timeRange, statusFilter, page]);
 
   const handleApplyFilter = async () => {
-    setLoading(true);
-    setPage(1);
-    await fetchLogs(1);
-    setLoading(false);
+    if (page !== 1) {
+      forceStatsRef.current = true;
+      setPage(1);
+      return;
+    }
+    await fetchLogs(1, true);
   };
 
   const handleRefresh = async () => {
-    await fetchLogs(page);
+    await Promise.all([fetchLogs(page, true), fetchModelOptions()]);
   };
 
   const fmtNum = (n: number) => (n || 0).toLocaleString();
@@ -179,13 +220,16 @@ function RequestLogs({ virtualKeys, providers, onViewLogs }: RequestLogsProps) {
           </div>
           <div className="space-y-1">
             <label className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">Model</label>
-            <input
-              type="text"
-              placeholder="All models"
+            <select
               value={modelFilter}
               onChange={(e) => setModelFilter(e.target.value)}
-              className="w-full bg-white border border-neutral-200 rounded-lg px-3 py-1.5 text-xs text-neutral-800 outline-none focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400"
-            />
+              className="select w-full bg-white border border-neutral-200 rounded-lg px-3 py-1.5 text-xs text-neutral-800 outline-none focus:border-neutral-400 focus:ring-1 focus:ring-neutral-400 cursor-pointer"
+            >
+              <option value="">All Models</option>
+              {modelOptions.map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
           </div>
           <div className="space-y-1">
             <label className="text-[10px] font-bold uppercase tracking-wider text-neutral-400">Provider</label>

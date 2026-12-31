@@ -255,6 +255,8 @@ func TestContextualShortCredentials(t *testing.T) {
 	positives := []string{
 		"我的密码是 hunter2xK9mPq",
 		"密码：aB3$kL",
+		"密码dsdsd12",
+		"我的密码 dsdsd12 请保密",
 		"口令为 qwe123!@#",
 		"password: aB3$kL",
 		"password=hunter2",
@@ -274,6 +276,7 @@ func TestContextualShortCredentials(t *testing.T) {
 	}
 	negatives := []string{
 		"密码错误，请重试一下",
+		"密码错误请重试一下",
 		"password: my password is long",
 		"the password policy requires 12 characters",
 		"密码是 123456", // pure digits are too ambiguous to redact blindly
@@ -282,6 +285,79 @@ func TestContextualShortCredentials(t *testing.T) {
 		if out, _ := e.RedactString(s); out != s {
 			t.Errorf("false positive for %q -> %q", s, out)
 		}
+	}
+}
+
+func TestKeywordCredentialRules(t *testing.T) {
+	e := enforceConfig(nil, nil)
+	positives := []string{
+		"client secret=dsdsd12",
+		"client secret: dsdsd12",
+		"client secret = dsdsd12",
+		"client secret dsdsd12",
+		"Client Secret: dsdsd12",
+		"api key = abc12345",
+		"api key abc12345",
+		"secret key: k9mPq2vR",
+		"密码 dsdsd12",
+	}
+	for _, s := range positives {
+		out, _ := e.RedactString(s)
+		if out == s {
+			t.Errorf("missed keyword secret: %q", s)
+		}
+		if !strings.Contains(out, "SG_P_") {
+			t.Errorf("expected placeholder for %q, got %q", s, out)
+		}
+	}
+	// Space-separated "client secret" reports the specific keyword.
+	space := enforceConfig(nil, nil)
+	space.RedactString("client secret dsdsd12")
+	found := false
+	for _, h := range space.Hits() {
+		if h.Rule == "keyword-credential" && h.Keyword == "client secret" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected keyword-credential hit for client secret, got %v", space.Hits())
+	}
+	negatives := []string{
+		"client secret policy",
+		"the client secret is rotated periodically",
+		"client secret=123456",
+		"token bucket 5000",
+		"the password policy requires 12 characters",
+		"密码错误请重试一下",
+	}
+	for _, s := range negatives {
+		if out, _ := e.RedactString(s); out != s {
+			t.Errorf("false positive for %q -> %q", s, out)
+		}
+	}
+	off := false
+	disabled := New(domain.Redaction{Mode: "enforce", BuiltinPatterns: &off}, nil)
+	if out, _ := disabled.RedactString("client secret dsdsd12"); out != "client secret dsdsd12" {
+		t.Errorf("builtin keyword ran while builtins disabled: %q", out)
+	}
+}
+
+func TestCustomPatternImplementsKeywordRule(t *testing.T) {
+	e := New(domain.Redaction{
+		Mode: "enforce",
+		Patterns: []domain.RedactionPattern{{
+			Name:    "my-keyword",
+			Pattern: `(?i)\bmy-word(?:[ \t]*[:=：][ \t]*|[ \t]+)["']?([A-Za-z0-9_\-./+=!@#$%^&*]{5,}[0-9][A-Za-z0-9_\-./+=!@#$%^&*]*)`,
+			Group:   1,
+		}},
+	}, nil)
+	for _, s := range []string{"my-word: dsdsd12", "my-word = dsdsd12", "my-word dsdsd12"} {
+		if out, _ := e.RedactString(s); out == s {
+			t.Errorf("custom keyword regex missed: %q", s)
+		}
+	}
+	if out, _ := e.RedactString("my-word policy"); out != "my-word policy" {
+		t.Errorf("custom keyword regex false positive: %q", out)
 	}
 }
 
@@ -302,7 +378,7 @@ func TestEntropyDetectsUnlabelledSecrets(t *testing.T) {
 		"密 pass is hunter2xK9mPq",
 		"here: xK9mPq2vRt7Lw4nBz8Qf3jHs",
 		"value k9Qm2vPz7Lw4nB8x!Tq end",
-		"口令 x9Kp2mQabcdef",
+		"unlabelled x9Kp2mQabcdef",
 	}
 	for _, s := range positives {
 		out, _ := e.RedactString(s)

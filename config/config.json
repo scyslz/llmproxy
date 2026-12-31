@@ -94,16 +94,21 @@
     "entropyDetection": false,
     "entropyMinLength": 8,
     "entropyMinChars": 4,
-    "injectHint": true,
-    "restoreResponses": true,
     "patterns": [
       {
         "name": "sk-keys",
         "pattern": "\\bsk-[A-Za-z0-9_-]{9,}"
+      },
+      {
+        "name": "cjk-keyword",
+        "pattern": "(?:密)\\s*[:=：]?\\s*[\"']?([A-Za-z0-9_\\-./+=!@#$%^&*]{6,})",
+        "group": 1
       }
     ],
     "allowlist": [
       "^sk-[a-z-]+$"
-    ]
+    ],
+    "injectHint": true,
+    "restoreResponses": true
   }
 }

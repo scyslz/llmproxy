@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -734,16 +735,7 @@ func (m *Manager) HandleRotateLogs(w http.ResponseWriter, _ *http.Request) {
 
 // --- Request Logs ---
 
-func (m *Manager) HandleListRequestLogs(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	if limit <= 0 || limit > 1000 {
-		limit = 500
-	}
-	offset, _ := strconv.Atoi(q.Get("offset"))
-	if offset < 0 {
-		offset = 0
-	}
+func parseRequestLogFilter(q url.Values) logstore.QueryFilter {
 	f := logstore.QueryFilter{
 		Key:      q.Get("key"),
 		Model:    q.Get("model"),
@@ -762,6 +754,20 @@ func (m *Manager) HandleListRequestLogs(w http.ResponseWriter, r *http.Request) 
 			f.To = &ms
 		}
 	}
+	return f
+}
+
+func (m *Manager) HandleListRequestLogs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 1000 {
+		limit = 500
+	}
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	f := parseRequestLogFilter(q)
 	logs, err := m.ReqStore.Query(f, limit, offset)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -792,26 +798,8 @@ func (m *Manager) resolveLogDetail(logs []logstore.RequestLog) {
 }
 
 func (m *Manager) HandleRequestLogsStats(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	f := logstore.QueryFilter{
-		Key:      q.Get("key"),
-		Model:    q.Get("model"),
-		Provider: q.Get("provider"),
-		Status:   q.Get("status"),
-	}
-	if fromStr := q.Get("from"); fromStr != "" {
-		if t, err := time.Parse(time.RFC3339, fromStr); err == nil {
-			ms := t.UnixMilli()
-			f.From = &ms
-		}
-	}
-	if toStr := q.Get("to"); toStr != "" {
-		if tt, err := time.Parse(time.RFC3339, toStr); err == nil {
-			ms := tt.UnixMilli()
-			f.To = &ms
-		}
-	}
-	count, prompt, completion, cached, total, avgTTFT, avgTPS, timedCount, err := m.ReqStore.StatsSummary(f)
+	f := parseRequestLogFilter(r.URL.Query())
+	count, prompt, completion, cached, total, avgTTFT, avgTPS, timedCount, err := m.ReqStore.StatsSummaryCached(f)
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
@@ -826,6 +814,15 @@ func (m *Manager) HandleRequestLogsStats(w http.ResponseWriter, r *http.Request)
 		"avgTokensPerSec":  avgTPS,
 		"timedCount":       timedCount,
 	})
+}
+
+func (m *Manager) HandleRequestLogModels(w http.ResponseWriter, _ *http.Request) {
+	models, err := m.ReqStore.DistinctModels()
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, models)
 }
 
 func (m *Manager) HandleClearRequestLogs(w http.ResponseWriter, _ *http.Request) {

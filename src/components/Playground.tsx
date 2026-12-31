@@ -389,7 +389,7 @@ export default function Playground({ virtualKeys, providers, activeProviderName,
                 <option value="">None (Direct proxy)</option>
                 {virtualKeys.map((k) => (
                   <option key={k.key} value={k.key}>
-                    {k.name} ({k.key.substring(0, 10)}...)
+                    {k.name}
                   </option>
                 ))}
               </select>

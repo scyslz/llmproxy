@@ -150,21 +150,27 @@ var builtinRules = []builtinRule{
 		accept:   looksLikeSchemeCredential,
 	},
 	{
-		name:     "credential-assignment",
-		keywords: []string{"api_key", "apikey", "secret", "token", "password", "passwd", "bearer", "authorization"},
-		re:       regexp.MustCompile(`(?i)\b(?:api[_-]?key|secret|token|password|passwd|bearer|authorization)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([A-Za-z0-9_\-./+=]{16,})`),
-		group:    1,
+		name: "credential-assignment",
+		keywords: []string{
+			"api_key", "apikey", "api key", "client_secret", "clientsecret", "client secret",
+			"secret_key", "secretkey", "secret key", "access_key", "accesskey", "access key",
+			"private_key", "privatekey", "private key", "secret", "token", "password", "passwd",
+			"bearer", "authorization",
+		},
+		re:    regexp.MustCompile(`(?i)\b(?:api[ _-]?key|apikey|client[ _-]?secret|clientsecret|secret[ _-]?key|secretkey|access[ _-]?key|accesskey|private[ _-]?key|privatekey|secret|token|password|passwd|bearer|authorization)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([A-Za-z0-9_\-./+=]{16,})`),
+		group: 1,
 	},
 	{
 		// Layer B: short passwords and arbitrary characters after an explicit
 		// assignment keyword (e.g. "password: aB3$kL", "token=x9Kp2mQ").
 		name: "credential-assignment-relaxed",
 		keywords: []string{
-			"api_key", "apikey", "secret", "token", "password", "passwd",
-			"passphrase", "pwd", "bearer", "authorization", "access_key",
-			"accesskey", "private_key", "privatekey", "client_secret",
+			"api_key", "apikey", "api key", "client_secret", "clientsecret", "client secret",
+			"secret_key", "secretkey", "secret key", "access_key", "accesskey", "access key",
+			"private_key", "privatekey", "private key", "secret", "token", "password",
+			"passwd", "passphrase", "pwd", "bearer", "authorization",
 		},
-		re:     regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|token|password|passwd|passphrase|pwd|bearer|authorization|access[_-]?key|private[_-]?key|client[_-]?secret)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([^\s"'\\，。；,;(){}\[\]<>]{6,})`),
+		re:     regexp.MustCompile(`(?i)\b(?:api[ _-]?key|apikey|client[ _-]?secret|clientsecret|secret[ _-]?key|secretkey|access[ _-]?key|accesskey|private[ _-]?key|privatekey|secret|token|password|passwd|passphrase|pwd|bearer|authorization)\b[ \t]*\\*["']?[ \t]*[:=：][ \t]*\\*["']?([^\s"'\\，。；,;(){}\[\]<>]{6,})`),
 		group:  1,
 		accept: looksLikeCredentialValue,
 	},
@@ -176,6 +182,88 @@ var builtinRules = []builtinRule{
 		group:    1,
 		accept:   looksLikeCredentialValue,
 	},
+	{
+		// Layer B (Chinese, no separator): 密码dsdsd12 / 我的密码 dsdsd12.
+		// Values are restricted to ASCII credential characters so ordinary
+		// Chinese prose such as 密码错误 never matches.
+		name:     "credential-assignment-cjk-bare",
+		keywords: []string{"密码", "口令", "密钥", "令牌", "凭证", "凭据", "授权码"},
+		re:       regexp.MustCompile(`(?:密码|口令|密钥|令牌|凭证|凭据|授权码)[ \t]*["']?([A-Za-z0-9_\-./+=!@#$%^&*]{6,})`),
+		group:    1,
+		accept:   looksLikeCredentialValue,
+	},
+}
+
+// builtinCredentialKeywords are the default keywords scanned by the generic
+// keyword rule. After a keyword, spaces and = / : separators are skipped and
+// the following contiguous value is masked when it looks like a credential.
+var builtinCredentialKeywords = []string{
+	"password", "passwd", "passphrase", "pwd",
+	"secret", "client secret", "client_secret", "client-secret", "clientsecret",
+	"secret key", "secret_key", "secret-key", "secretkey",
+	"api key", "api_key", "api-key", "apikey",
+	"access key", "access_key", "access-key", "accesskey",
+	"private key", "private_key", "private-key", "privatekey",
+	"token", "access token", "access_token", "refresh token", "refresh_token",
+	"bearer", "authorization", "credential", "credentials",
+	"密码", "口令", "密钥", "令牌", "凭证", "凭据", "授权码",
+}
+
+const keywordValuePattern = `[A-Za-z0-9_\-./+=!@#$%^&*]{6,}`
+
+func isASCIIKeyword(s string) bool {
+	for _, r := range s {
+		if r > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
+}
+
+// buildKeywordRules compiles each keyword into a regex rule. ASCII keywords
+// need a separator or whitespace before the value (so prose like "token bucket"
+// cannot match), while CJK keywords allow the value directly after the keyword
+// (密码dsdsd12).
+func buildKeywordRules(keywords []string) []builtinRule {
+	seen := map[string]bool{}
+	var rules []builtinRule
+	for _, raw := range keywords {
+		kw := strings.TrimSpace(raw)
+		if kw == "" {
+			continue
+		}
+		lower := strings.ToLower(kw)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		quoted := regexp.QuoteMeta(kw)
+		var expr string
+		gate := kw
+		if isASCIIKeyword(kw) {
+			expr = `(?i)\b` + quoted + `(?:[ \t]*[:=：][ \t]*|[ \t]+)["']?(` + keywordValuePattern + `)`
+			gate = lower
+		} else {
+			expr = `(?:` + quoted + `)(?:[ \t]*[:=：]?[ \t]*)["']?(` + keywordValuePattern + `)`
+		}
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			continue
+		}
+		rules = append(rules, builtinRule{
+			name:     "keyword-credential",
+			keywords: []string{gate},
+			re:       re,
+			group:    1,
+			accept:   looksLikeCredentialValue,
+		})
+	}
+	// Longer keywords first so "client secret" wins over the generic "secret"
+	// when both are present in the text.
+	sort.SliceStable(rules, func(i, j int) bool {
+		return len(rules[i].keywords[0]) > len(rules[j].keywords[0])
+	})
+	return rules
 }
 
 type exactEntry struct {
@@ -289,6 +377,7 @@ type Engine struct {
 	ac               []acNode
 	builtins         bool
 	builtinKeywords  []string
+	rules            []builtinRule
 	custom           []customRule
 	allowSubstrings  []string
 	allowRegex       []*regexp.Regexp
@@ -393,18 +482,22 @@ func New(cfg domain.Redaction, providerKeys map[string]string) *Engine {
 			e.allowSubstrings = append(e.allowSubstrings, s)
 		}
 	}
+	var rules []builtinRule
 	if e.builtins {
-		kw := map[string]bool{}
-		for _, r := range builtinRules {
-			for _, k := range r.keywords {
-				kw[k] = true
-			}
-		}
-		for k := range kw {
-			e.builtinKeywords = append(e.builtinKeywords, k)
-		}
-		sort.Strings(e.builtinKeywords)
+		rules = append(rules, builtinRules...)
+		rules = append(rules, buildKeywordRules(builtinCredentialKeywords)...)
 	}
+	e.rules = rules
+	kw := map[string]bool{}
+	for _, r := range rules {
+		for _, k := range r.keywords {
+			kw[k] = true
+		}
+	}
+	for k := range kw {
+		e.builtinKeywords = append(e.builtinKeywords, k)
+	}
+	sort.Strings(e.builtinKeywords)
 	e.hint = e.buildHint()
 	// Exact configured values are immutable for this engine: seed them as
 	// permanent vault entries that are never evicted or overwritten.
@@ -725,7 +818,7 @@ func (e *Engine) redactSegment(s string, enforce bool, record func(string, strin
 	// values the current phase replaced into the lowercased copy so keyword
 	// gating stays in sync with the rewritten text.
 	lower := strings.ToLower(s)
-	if e.builtins && len(e.builtinKeywords) > 0 {
+	if len(e.builtinKeywords) > 0 {
 		hit := false
 		for _, kw := range e.builtinKeywords {
 			if strings.Contains(lower, kw) {
@@ -734,7 +827,7 @@ func (e *Engine) redactSegment(s string, enforce bool, record func(string, strin
 			}
 		}
 		if hit {
-			for _, rule := range builtinRules {
+			for _, rule := range e.rules {
 				ruleHit := false
 				for _, kw := range rule.keywords {
 					if strings.Contains(lower, kw) {

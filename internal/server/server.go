@@ -188,6 +188,7 @@ func Run(cfg *config.Manager, sysStore *logstore.SystemStore, reqStore *logstore
 
 	// --- Request Logs ---
 	mux.HandleFunc("/api/request-logs/stats", hand.HandleRequestLogsStats)
+	mux.HandleFunc("/api/request-logs/models", hand.HandleRequestLogModels)
 	mux.HandleFunc("/api/request-logs/clear", hand.HandleClearRequestLogs)
 	mux.HandleFunc("/api/request-logs", hand.HandleListRequestLogs)
 

@@ -1063,6 +1063,20 @@ func isStream(resp *http.Response) bool {
 	return strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 }
 
+// tokensPerSec computes output throughput over the generation window. Fast
+// streams can finish within the same millisecond as the first token; clamp the
+// window to 1ms so they still get a speed sample instead of being dropped.
+func tokensPerSec(stream bool, completion, durMS, firstTokenMS int) float64 {
+	if !stream || completion <= 0 || firstTokenMS <= 0 {
+		return 0
+	}
+	genMS := durMS - firstTokenMS
+	if genMS < 1 {
+		genMS = 1
+	}
+	return math.Round(float64(completion)*1000/float64(genMS)*10) / 10
+}
+
 // logRequest 写入一条请求日志（持久化 + 有界裁剪）。
 func (a *App) logRequest(h *handlerCtx, provider, model string, status int,
 	prompt, completion, cached, total int, stream bool, errMsg string) {
@@ -1070,10 +1084,7 @@ func (a *App) logRequest(h *handlerCtx, provider, model string, status int,
 		return
 	}
 	durMS := int(time.Since(h.start).Milliseconds())
-	tps := 0.0
-	if stream && h.firstTokenMS > 0 && completion > 0 && durMS > h.firstTokenMS {
-		tps = math.Round(float64(completion)*1000/float64(durMS-h.firstTokenMS)*10) / 10
-	}
+	tps := tokensPerSec(stream, completion, durMS, h.firstTokenMS)
 	rl := &logstore.RequestLog{
 		ID:             ShortID(),
 		Timestamp:      time.Now().UTC().Format("2006-01-02T15:04:05.000Z"),
