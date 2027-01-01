@@ -985,3 +985,348 @@ func TestCredentialRulesIgnoreSyntaxBrackets(t *testing.T) {
 		t.Fatalf("trimCredentialEdges = %q", got)
 	}
 }
+
+func chatSSEEvent(t *testing.T, content string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"id": "c1", "object": "chat.completion.chunk", "model": "m1",
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": content}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "data: " + string(b) + "\n\n"
+}
+
+func TestSSERestoringWriterSplitAcrossEvents(t *testing.T) {
+	const secret = "S3cr3tP4ssw0rd!"
+	e := enforceConfig([]domain.RedactionValue{{Name: "MY_PASSWORD", Value: secret}}, nil)
+	red, _ := e.RedactString("pw=" + secret)
+	loc := placeholderRe.FindString(red)
+	if loc == "" {
+		t.Fatalf("no placeholder in %q", red)
+	}
+	parts := []string{"pw=", loc[:5], loc[5:12], loc[12:], " done"}
+	var buf bytes.Buffer
+	rw := NewSSERestoringWriter(&testWriter{&buf}, e)
+	for _, part := range parts {
+		if _, err := rw.Write([]byte(chatSSEEvent(t, part))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rw.Write([]byte("data: [DONE]\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "SG_") {
+		t.Fatalf("placeholder leaked: %s", out)
+	}
+	var got strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var ev struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			t.Fatalf("bad event %q: %v", line, err)
+		}
+		if len(ev.Choices) > 0 {
+			got.WriteString(ev.Choices[0].Delta.Content)
+		}
+	}
+	if got.String() != "pw="+secret+" done" {
+		t.Fatalf("accumulated content = %q, want %q", got.String(), "pw="+secret+" done")
+	}
+}
+
+func TestSSERestoringWriterClaudeToolArgsSplit(t *testing.T) {
+	const secret = "S3cr3tP4ssw0rd!"
+	e := enforceConfig([]domain.RedactionValue{{Name: "MY_PASSWORD", Value: secret}}, nil)
+	red, _ := e.RedactString(secret)
+	loc := placeholderRe.FindString(red)
+	if loc == "" {
+		t.Fatalf("no placeholder in %q", red)
+	}
+	prefix := `{"path":"/tmp/pw.txt","content":"`
+	args := prefix + loc + `"}`
+	cuts := []int{0, len(prefix) + len(loc)/3, len(prefix) + 2*len(loc)/3, len(args)}
+	var buf bytes.Buffer
+	rw := NewSSERestoringWriter(&testWriter{&buf}, e)
+	for i := 0; i+1 < len(cuts); i++ {
+		ev := map[string]any{
+			"type": "content_block_delta", "index": 0,
+			"delta": map[string]any{"type": "input_json_delta", "partial_json": args[cuts[i]:cuts[i+1]]},
+		}
+		b, _ := json.Marshal(ev)
+		if _, err := rw.Write([]byte("event: content_block_delta\ndata: " + string(b) + "\n\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rw.Write([]byte("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "SG_") {
+		t.Fatalf("placeholder leaked: %s", out)
+	}
+	var partial strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var ev struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type        string `json:"type"`
+				PartialJSON string `json:"partial_json"`
+			} `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			continue
+		}
+		if ev.Type == "content_block_delta" && ev.Delta.Type == "input_json_delta" {
+			partial.WriteString(ev.Delta.PartialJSON)
+		}
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(partial.String()), &parsed); err != nil {
+		t.Fatalf("accumulated partial_json invalid: %q: %v", partial.String(), err)
+	}
+	if parsed["content"] != secret {
+		t.Fatalf("restored content = %q, want %q", parsed["content"], secret)
+	}
+}
+
+func TestSSERestoringWriterResponsesDeltaSplit(t *testing.T) {
+	const secret = "S3cr3tP4ssw0rd!"
+	e := enforceConfig([]domain.RedactionValue{{Name: "MY_PASSWORD", Value: secret}}, nil)
+	red, _ := e.RedactString("pw=" + secret)
+	loc := placeholderRe.FindString(red)
+	if loc == "" {
+		t.Fatalf("no placeholder in %q", red)
+	}
+	parts := []string{"pw=", loc[:7], loc[7:], "!"}
+	var buf bytes.Buffer
+	rw := NewSSERestoringWriter(&testWriter{&buf}, e)
+	for _, part := range parts {
+		ev := map[string]any{
+			"type": "response.output_text.delta", "item_id": "msg_1",
+			"output_index": 0, "content_index": 0, "delta": part,
+		}
+		b, _ := json.Marshal(ev)
+		if _, err := rw.Write([]byte("event: response.output_text.delta\ndata: " + string(b) + "\n\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "SG_") {
+		t.Fatalf("placeholder leaked: %s", out)
+	}
+	var got strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		var ev struct {
+			Type  string `json:"type"`
+			Delta string `json:"delta"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			t.Fatalf("bad event %q: %v", line, err)
+		}
+		if ev.Type == "response.output_text.delta" {
+			got.WriteString(ev.Delta)
+		}
+	}
+	if got.String() != "pw="+secret+"!" {
+		t.Fatalf("accumulated delta = %q", got.String())
+	}
+}
+
+func TestSSERestoringWriterFlushesPartialPrefixLiteral(t *testing.T) {
+	const secret = "S3cr3tP4ssw0rd!"
+	e := enforceConfig([]domain.RedactionValue{{Name: "MY_PASSWORD", Value: secret}}, nil)
+	var buf bytes.Buffer
+	rw := NewSSERestoringWriter(&testWriter{&buf}, e)
+	if _, err := rw.Write([]byte(chatSSEEvent(t, "ends with SG_"))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rw.Write([]byte("data: [DONE]\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	var got strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var ev struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			t.Fatalf("bad event %q: %v", line, err)
+		}
+		if len(ev.Choices) > 0 {
+			got.WriteString(ev.Choices[0].Delta.Content)
+		}
+	}
+	if got.String() != "ends with SG_" {
+		t.Fatalf("flushed content = %q, want %q", got.String(), "ends with SG_")
+	}
+}
+
+func TestSSERestoringWriterEverySplitPoint(t *testing.T) {
+	const secret = "S3cr3tP4ssw0rd!"
+	e := enforceConfig([]domain.RedactionValue{{Name: "MY_PASSWORD", Value: secret}}, nil)
+	red, _ := e.RedactString(secret)
+	loc := placeholderRe.FindString(red)
+	if loc == "" {
+		t.Fatalf("no placeholder in %q", red)
+	}
+	for cut := 1; cut < len(loc); cut++ {
+		var buf bytes.Buffer
+		rw := NewSSERestoringWriter(&testWriter{&buf}, e)
+		if _, err := rw.Write([]byte(chatSSEEvent(t, loc[:cut]))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rw.Write([]byte(chatSSEEvent(t, loc[cut:]))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rw.Write([]byte("data: [DONE]\n\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := rw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		out := buf.String()
+		if strings.Contains(out, "SG_") {
+			t.Fatalf("cut=%d placeholder leaked: %s", cut, out)
+		}
+		if !strings.Contains(out, secret) {
+			t.Fatalf("cut=%d restored secret missing: %s", cut, out)
+		}
+	}
+}
+
+func TestSSERestoringWriterChatToolArgsSplit(t *testing.T) {
+	const secret = "S3cr3tP4ssw0rd!"
+	e := enforceConfig([]domain.RedactionValue{{Name: "MY_PASSWORD", Value: secret}}, nil)
+	red, _ := e.RedactString(secret)
+	loc := placeholderRe.FindString(red)
+	if loc == "" {
+		t.Fatalf("no placeholder in %q", red)
+	}
+	prefix := `{"path":"/tmp/pw.txt","content":"`
+	args := prefix + loc + `"}`
+	mid := len(prefix) + len(loc)/2
+	events := []map[string]any{
+		{"id": "c1", "object": "chat.completion.chunk", "model": "m1", "choices": []any{map[string]any{
+			"index": 0, "delta": map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{
+				"index": 0, "id": "call_1", "type": "function",
+				"function": map[string]any{"name": "write_file", "arguments": args[:mid]},
+			}}}, "finish_reason": nil,
+		}}},
+		{"id": "c1", "object": "chat.completion.chunk", "model": "m1", "choices": []any{map[string]any{
+			"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{
+				"index": 0, "function": map[string]any{"arguments": args[mid:]},
+			}}}, "finish_reason": "tool_calls",
+		}}},
+	}
+	var buf bytes.Buffer
+	rw := NewSSERestoringWriter(&testWriter{&buf}, e)
+	for _, ev := range events {
+		b, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rw.Write([]byte("data: " + string(b) + "\n\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := rw.Write([]byte("data: [DONE]\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "SG_") {
+		t.Fatalf("placeholder leaked: %s", out)
+	}
+	var got strings.Builder
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var ev struct {
+			Choices []struct {
+				Delta struct {
+					ToolCalls []struct {
+						Function struct {
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev); err != nil {
+			t.Fatalf("bad event %q: %v", line, err)
+		}
+		if len(ev.Choices) > 0 && len(ev.Choices[0].Delta.ToolCalls) > 0 {
+			got.WriteString(ev.Choices[0].Delta.ToolCalls[0].Function.Arguments)
+		}
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(got.String()), &parsed); err != nil {
+		t.Fatalf("accumulated arguments invalid: %q: %v", got.String(), err)
+	}
+	if parsed["content"] != secret {
+		t.Fatalf("restored content = %q, want %q", parsed["content"], secret)
+	}
+}
+
+func TestResponseRestoringWriterOnlyUsesSSEWhenRestoring(t *testing.T) {
+	off := New(domain.Redaction{Mode: "off"}, nil)
+	if rw := NewResponseRestoringWriter(&testWriter{&bytes.Buffer{}}, off, true); rw.sse != nil {
+		t.Fatal("off mode should pass through without SSE writer")
+	}
+	shadow := New(domain.Redaction{Mode: "shadow"}, nil)
+	if rw := NewResponseRestoringWriter(&testWriter{&bytes.Buffer{}}, shadow, true); rw.sse != nil {
+		t.Fatal("shadow mode should pass through without SSE writer")
+	}
+	noRestore := enforceConfig(nil, nil)
+	disabled := false
+	noRestore.restoreResponses = disabled
+	if rw := NewResponseRestoringWriter(&testWriter{&bytes.Buffer{}}, noRestore, true); rw.sse != nil {
+		t.Fatal("disabled restore should pass through without SSE writer")
+	}
+	active := enforceConfig([]domain.RedactionValue{{Name: "K", Value: "ghp_0123456789abcdefghijklmnopqrstuvwxyz"}}, nil)
+	if rw := NewResponseRestoringWriter(&testWriter{&bytes.Buffer{}}, active, true); rw.sse == nil {
+		t.Fatal("active restoration should use SSE writer for streams")
+	}
+	if rw := NewResponseRestoringWriter(&testWriter{&bytes.Buffer{}}, active, false); rw.sse != nil {
+		t.Fatal("non-SSE responses should keep the raw writer")
+	}
+}

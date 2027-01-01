@@ -753,7 +753,7 @@ func (a *App) handlePassthrough(w http.ResponseWriter, r *http.Request, h *handl
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	rw := redact.NewRestoringWriter(w, h.redact)
+	rw := redact.NewResponseRestoringWriter(w, h.redact, strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream"))
 	defer func() {
 		_ = rw.Flush()
 		rw.FlushWriter()
@@ -912,7 +912,7 @@ func (a *App) streamResponse(w http.ResponseWriter, r *http.Request, h *handlerC
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	rw := redact.NewRestoringWriter(w, h.redact)
+	rw := redact.NewResponseRestoringWriter(w, h.redact, stream)
 	defer func() {
 		_ = rw.Flush()
 		rw.FlushWriter()

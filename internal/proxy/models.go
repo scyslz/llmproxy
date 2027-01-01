@@ -444,10 +444,10 @@ func (a *App) HandleDirectChat(w http.ResponseWriter, r *http.Request, providerI
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	rw := redact.NewRestoringWriter(w, h.redact)
+	stream := isStream(resp)
+	rw := redact.NewResponseRestoringWriter(w, h.redact, stream)
 	defer func() { _ = rw.Flush() }()
 
-	stream := isStream(resp)
 	var parser UsageParser
 	var body bytes.Buffer
 	statusOut := resp.StatusCode
@@ -605,10 +605,10 @@ func (a *App) HandleDirectResponses(w http.ResponseWriter, r *http.Request, prov
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	rw := redact.NewRestoringWriter(w, h.redact)
+	stream := isStream(resp)
+	rw := redact.NewResponseRestoringWriter(w, h.redact, stream)
 	defer func() { _ = rw.Flush() }()
 
-	stream := isStream(resp)
 	var parser UsageParser
 	var body bytes.Buffer
 	statusOut := resp.StatusCode

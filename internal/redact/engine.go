@@ -1692,18 +1692,39 @@ type RestoringWriter struct {
 	http.ResponseWriter
 	engine  *Engine
 	pending []byte
+	sse     *sseRestoreState
 }
 
 func NewRestoringWriter(w http.ResponseWriter, e *Engine) *RestoringWriter {
 	return &RestoringWriter{ResponseWriter: w, engine: e}
 }
 
+// NewSSERestoringWriter returns a writer for text/event-stream responses. It
+// restores placeholders inside SSE JSON string values and carries a partial
+// placeholder across delta events of the same streamed field.
+func NewSSERestoringWriter(w http.ResponseWriter, e *Engine) *RestoringWriter {
+	return &RestoringWriter{ResponseWriter: w, engine: e, sse: newSSERestoreState()}
+}
+
+// NewResponseRestoringWriter selects the SSE-aware writer only when response
+// restoration is active and the response is an SSE stream. When restoration
+// is off or shadowed, the response passes straight through.
+func NewResponseRestoringWriter(w http.ResponseWriter, e *Engine, sse bool) *RestoringWriter {
+	if sse && e != nil && e.ShouldRestore() {
+		return NewSSERestoringWriter(w, e)
+	}
+	return NewRestoringWriter(w, e)
+}
+
 func (rw *RestoringWriter) Write(p []byte) (int, error) {
-	if rw.engine == nil || !rw.engine.ShouldRestore() || len(p) == 0 {
-		if rw.engine == nil || !rw.engine.ShouldRestore() {
-			return rw.ResponseWriter.Write(p)
-		}
+	if rw.engine == nil || !rw.engine.ShouldRestore() {
+		return rw.ResponseWriter.Write(p)
+	}
+	if len(p) == 0 {
 		return 0, nil
+	}
+	if rw.sse != nil {
+		return rw.writeSSE(p)
 	}
 	rw.pending = append(rw.pending, p...)
 	for {
@@ -1728,7 +1749,13 @@ func (rw *RestoringWriter) Write(p []byte) (int, error) {
 // Remaining bytes at EOF cannot form a placeholder any more, so a partial
 // prefix is emitted verbatim instead of being dropped.
 func (rw *RestoringWriter) Flush() error {
-	if rw.engine == nil || !rw.engine.ShouldRestore() || len(rw.pending) == 0 {
+	if rw.engine == nil || !rw.engine.ShouldRestore() {
+		return nil
+	}
+	if rw.sse != nil {
+		return rw.flushSSE()
+	}
+	if len(rw.pending) == 0 {
 		return nil
 	}
 	pending := rw.pending

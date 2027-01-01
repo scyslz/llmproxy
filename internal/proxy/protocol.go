@@ -240,13 +240,12 @@ func (a *App) transpileResponse(w http.ResponseWriter, r *http.Request, h *handl
 	}
 	w.WriteHeader(res.StatusCode)
 
-	rw := redact.NewRestoringWriter(w, h.redact)
+	stream := isStream(res)
+	rw := redact.NewResponseRestoringWriter(w, h.redact, stream)
 	defer func() {
 		_ = rw.Flush()
 		rw.FlushWriter()
 	}()
-
-	stream := isStream(res)
 	if h.logDetail != "off" {
 		h.proxyLog(a, logging.LevelInfo, "[API Proxy Complete] Status "+itoa(res.StatusCode)+" ("+spanMs(h.start)+") -> "+p.Name+" [converted "+inbound+"->"+target+"]")
 	}
